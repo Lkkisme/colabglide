@@ -363,11 +363,12 @@ impl ColabCliConfig {
         poll_secs: f64,
         max_secs: u64,
         beat_token: &str,
+        acked_fp: &str,
     ) -> Result<(Child, tempfile::NamedTempFile), String> {
         let launcher = format!(
             concat!(
                 "import subprocess, sys\n",
-                "p = subprocess.Popen([sys.executable, '-u', '/tmp/cg_agent.py', 'follow', {ckpt:?}, {poll:?}, {max_s:?}, {beat:?}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n",
+                "p = subprocess.Popen([sys.executable, '-u', '/tmp/cg_agent.py', 'follow', {ckpt:?}, {poll:?}, {max_s:?}, {beat:?}, {fp:?}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n",
                 "for raw in iter(p.stdout.readline, b''):\n",
                 "    sys.stdout.write(raw.decode('utf-8', 'replace'))\n",
                 "    sys.stdout.flush()\n",
@@ -378,7 +379,8 @@ impl ColabCliConfig {
             ckpt = remote_ckpt,
             poll = format!("{poll_secs:.2}"),
             max_s = max_secs.to_string(),
-            beat = beat_token
+            beat = beat_token,
+            fp = acked_fp
         );
         let mut tmp = tempfile::Builder::new()
             .prefix("cg_follow_")

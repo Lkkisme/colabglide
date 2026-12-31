@@ -31,7 +31,6 @@ TBE = SD / "tbe_addr.txt"
 DRAIN = SD / "drain"
 DONE = SD / "done"
 OFF = SD / "follow.offset"
-CKPT_FP = SD / "ckpt_fp.txt"
 SKIP_PREFIXES = (".tmp", ".staging")
 SKIP_SUFFIXES = (".tmp", ".part", ".partial")
 
@@ -74,14 +73,17 @@ def post_unassign(tbe: str) -> None:
     if not tbe:
         return
     url = f"http://{tbe}/unassign"
+    # Bypass HTTP_PROXY so link-local/private TBE_RUNTIME_ADDR is never hijacked by proxy env vars.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(3):
         try:
             req = urllib.request.Request(
                 url, data=b"", method="POST", headers={"Content-Length": "0"}
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with opener.open(req, timeout=10) as resp:
                 resp.read()
-                return
+                if 200 <= getattr(resp, "status", 200) < 300:
+                    return
         except Exception:
             time.sleep(2.0)
 
@@ -151,12 +153,12 @@ def cmd_watchdog(lease_ttl: float, post_ttl: float) -> None:
 def cmd_run(payload_path: str) -> None:
     cfg = json.loads(Path(payload_path).read_text("utf-8"))
     env = os.environ.copy()
-    if Path("/usr/lib64-nvidia").is_dir():
-        prev = env.get("LD_LIBRARY_PATH", "")
-        if "/usr/lib64-nvidia" not in prev.split(":"):
-            env["LD_LIBRARY_PATH"] = f"/usr/lib64-nvidia:{prev}" if prev else "/usr/lib64-nvidia"
     for k, v in cfg.get("env", {}).items():
         env[str(k)] = str(v)
+    if Path("/usr/lib64-nvidia").is_dir():
+        prev = env.get("LD_LIBRARY_PATH", "")
+        if "/usr/lib64-nvidia" not in [p for p in prev.split(":") if p]:
+            env["LD_LIBRARY_PATH"] = f"/usr/lib64-nvidia:{prev}" if prev else "/usr/lib64-nvidia"
 
     cwd = cfg.get("cwd") or "/content"
     Path(cwd).mkdir(parents=True, exist_ok=True)
@@ -220,12 +222,12 @@ def cmd_start(payload_path: str) -> None:
     tbe = find_tbe()
     if tbe:
         write_atomic(TBE, tbe)
-    for stale in (REC, DRAIN, DONE, PID, OFF, PULL_ACTIVE, CKPT_FP):
+    for stale in (REC, DRAIN, DONE, PID, OFF, PULL_ACTIVE):
         stale.unlink(missing_ok=True)
     LOG.write_bytes(b"")
     write_atomic(BEAT, "host-0")
     init_ckpt = Path(cfg["remote_ckpt"]) if cfg.get("remote_ckpt") else None
-    write_atomic(CKPT_FP, ckpt_fingerprint(init_ckpt))
+    init_fp = ckpt_fingerprint(init_ckpt)
     ttl = float(cfg.get("lease_ttl_secs", 480.0))
     pttl = float(cfg.get("post_exit_ttl_secs", 300.0))
     for args in (["watchdog", str(ttl), str(pttl)], ["run-wrapper", payload_path]):
@@ -235,10 +237,10 @@ def cmd_start(payload_path: str) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    print(f"CG_STARTED tbe={bool(tbe)} lease_ttl={int(ttl)}", flush=True)
+    print(f"CG_STARTED tbe={bool(tbe)} lease_ttl={int(ttl)} init_fp={init_fp}", flush=True)
 
 
-def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str) -> None:
+def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str, acked_fp: str) -> None:
     SD.mkdir(parents=True, exist_ok=True)
     # Write the host-supplied monotonic beat token ONCE per host-initiated slice.
     # If the host sleeps/crashes/loses network, no new slice starts and watchdog fires.
@@ -247,7 +249,8 @@ def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str) ->
     ckpt = Path(ckpt_str) if ckpt_str else None
     off_txt = read_text(OFF)
     off = int(off_txt) if off_txt.isdigit() else 0
-    last_fp = read_text(CKPT_FP)
+    # Seed baseline strictly from the host-acknowledged fingerprint for at-least-once delivery.
+    last_fp = acked_fp
     need_nl = False
     slice_end = time.monotonic() + max(5.0, max_secs)
 
@@ -278,7 +281,6 @@ def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str) ->
         fp = ckpt_fingerprint(ckpt)
         if fp and fp != last_fp:
             last_fp = fp
-            write_atomic(CKPT_FP, fp)
             emit_ctrl(f"[CG_CKPT_DIRTY] fp={fp}")
         if REC.is_file():
             flush_log(0)
@@ -416,6 +418,7 @@ if __name__ == "__main__":
             float(args[1]) if len(args) > 1 else 5.0,
             float(args[2]) if len(args) > 2 else 45.0,
             args[3] if len(args) > 3 else "",
+            args[4] if len(args) > 4 else "",
         )
     elif op == "drain":
         cmd_drain(float(args[0]) if args else 90.0)

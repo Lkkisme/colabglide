@@ -272,7 +272,7 @@ fn start_remote_job(
     cli: &ColabCliConfig,
     session_name: &str,
     payload_json: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(payload_json.as_bytes());
     let script = format!(
         concat!(
@@ -298,8 +298,14 @@ fn start_remote_job(
             err.trim()
         ));
     }
-    eprintln!("[colabglide] {}", out.trim());
-    Ok(())
+    let trimmed = out.trim();
+    eprintln!("[colabglide] {trimmed}");
+    let init_fp = trimmed
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("init_fp="))
+        .unwrap_or("")
+        .to_string();
+    Ok(init_fp)
 }
 
 fn sync_checkpoint_now(
@@ -415,6 +421,7 @@ struct FollowCtx<'a> {
     cfg: &'a RelayConfig,
     epoch: u64,
     lease_ttl_secs: u64,
+    initial_acked_fp: String,
     seq: &'a mut u64,
     checkpoints_committed: &'a mut u64,
     latest_snapshot: &'a mut Option<PathBuf>,
@@ -443,6 +450,7 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
     let mut slice_seq = 0u64;
     let mut last_sync = Instant::now();
     let mut ckpt_dirty = false;
+    let mut last_acked_fp = ctx.initial_acked_fp.clone();
     let sync_interval = Duration::from_secs(cfg.sync_interval_secs.max(3));
     // Bounded server-side exec slice keeps the exclusive `colab ssh` slot 100% free for pulls/drain,
     // drives true host-originated heartbeat renewals, and ensures a stale cell self-exits quickly.
@@ -461,6 +469,7 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
             poll_s,
             slice_secs,
             &beat_token,
+            &last_acked_fp,
         )?;
         let stdout_pipe = child.stdout.take().ok_or("Missing follow stdout")?;
         let stderr_pipe = child.stderr.take().ok_or("Missing follow stderr")?;
@@ -487,8 +496,20 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
         let mut received_receipt: Option<RemoteReceipt> = None;
         let mut slice_completed_cleanly = false;
         let mut hard_drain_expired = false;
+        let mut saw_eof = false;
+        // Host-side slice ceiling defeats silent half-open WebSocket hangs on #106 token expiry
+        // so the host always breaks out, reattaches, and refreshes heartbeat before lease_ttl_secs.
+        let mut slice_deadline = Instant::now() + Duration::from_secs(slice_secs + 30);
 
         loop {
+            if Instant::now() >= slice_deadline {
+                eprintln!(
+                    "[colabglide] Follow slice exceeded host ceiling ({}s); resetting stream to verify liveness and renew heartbeat...",
+                    slice_secs + 30
+                );
+                break;
+            }
+
             // Trigger graceful drain when wall-clock/CU deadline or Ctrl+C hits.
             let user_cancel = cancel.load(Ordering::Acquire);
             if !drain_sent && (Instant::now() >= drain_deadline || user_cancel) {
@@ -536,6 +557,7 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
             }
 
             if ckpt_dirty && !drain_sent && last_sync.elapsed() >= sync_interval {
+                let sync_start = Instant::now();
                 match sync_checkpoint_now(cli, session_name, cfg, epoch, ctx.seq, manifest_path) {
                     Ok(Some(path)) => {
                         *ctx.checkpoints_committed += 1;
@@ -552,12 +574,20 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
                         );
                     }
                 }
+                let sync_elapsed = sync_start.elapsed();
+                slice_deadline += sync_elapsed;
                 last_sync = Instant::now();
             }
 
             match rx.recv_timeout(Duration::from_millis(400)) {
                 Ok(FollowEvent::Line(line)) => {
-                    if line.starts_with("[CG_CKPT_DIRTY]") {
+                    if let Some(rest) = line.strip_prefix("[CG_CKPT_DIRTY]") {
+                        if let Some(fp) = rest
+                            .split_whitespace()
+                            .find_map(|tok| tok.strip_prefix("fp="))
+                        {
+                            last_acked_fp = fp.to_string();
+                        }
                         ckpt_dirty = true;
                     } else if line.trim() == "[CG_SLICE_DONE]" {
                         slice_completed_cleanly = true;
@@ -577,16 +607,30 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
                         let _ = io::stdout().flush();
                     }
                 }
-                Ok(FollowEvent::Eof) => break,
+                Ok(FollowEvent::Eof) => {
+                    saw_eof = true;
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    saw_eof = true;
+                    break;
+                }
             }
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = t_out.join();
-        let _ = t_err.join();
+        if saw_eof {
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Detach reader threads after forced kill so inherited Windows grandchild pipe
+            // handles cannot deadlock slice rollover or teardown.
+            drop(t_out);
+            drop(t_err);
+        }
 
         if let Some(rec) = received_receipt {
             drain_guard.join_now();
@@ -1059,7 +1103,7 @@ pub fn run_relay(
             "post_exit_ttl_secs": 300,
             "env": env_map,
         });
-        start_remote_job(cli, &session_name, &payload.to_string())?;
+        let initial_acked_fp = start_remote_job(cli, &session_name, &payload.to_string())?;
 
         let gen_started = Instant::now();
         let drain_deadline = gen_started + Duration::from_secs(drain_budget_secs);
@@ -1076,6 +1120,7 @@ pub fn run_relay(
             cfg,
             epoch: next_epoch,
             lease_ttl_secs,
+            initial_acked_fp,
             seq: &mut seq,
             checkpoints_committed: &mut checkpoints_committed,
             latest_snapshot: &mut latest_snapshot,
