@@ -553,6 +553,25 @@ fn combine_out(out: &str, err: &str) -> String {
     }
 }
 
+/// Terminate a spawned CLI process AND any Windows grandchild processes (`colab.exe` -> `python.exe`)
+/// so inherited pipe handles cannot leak threads on forced timeout/kill.
+pub fn kill_child_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let mut tk = Command::new("taskkill");
+        tk.creation_flags(CREATE_NO_WINDOW_FLAG);
+        let _ = tk
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn wait_child_with_timeout(
     child: &mut Child,
     timeout: Duration,
@@ -575,10 +594,8 @@ fn wait_child_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Detach reader threads on forced timeout kill so an inherited Windows
-                    // grandchild handle cannot deadlock timeout recovery.
+                    kill_child_tree(child);
+                    // Detach reader threads as fallback in case an OS handle lingers.
                     drop(t_out);
                     drop(t_err);
                     return Err(format!("Command timed out after {}s", timeout.as_secs()));

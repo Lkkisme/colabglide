@@ -267,7 +267,7 @@ pub fn compute_lease_ttl_secs(
     poll_secs: f64,
     fallback_ttl_secs: u64,
 ) -> u64 {
-    let min_ttl = (3.0 * poll_secs.max(5.0)).ceil() as u64;
+    let min_ttl = ((3.0 * poll_secs.max(5.0)).ceil() as u64).max(120);
     if rate_cu_per_hr <= 0.05 || max_waste_cu <= 0.0 {
         return fallback_ttl_secs.max(min_ttl);
     }
@@ -326,6 +326,8 @@ mod tests {
         // H100 ~11.5 CU/hr, max waste 1.5 CU -> ~455s (~7.5 min)
         let ttl = compute_lease_ttl_secs(1.5, 11.5, 15.0, 480);
         assert!((440..=470).contains(&ttl), "ttl={ttl}");
+        // Tight --max-waste-cu clamps to safe >=120s floor so slice_secs + buffer + connect < lease_ttl.
+        assert_eq!(compute_lease_ttl_secs(0.1, 11.5, 15.0, 480), 120);
         // Free CPU 0 CU/hr -> fallback
         assert_eq!(compute_lease_ttl_secs(1.5, 0.0, 15.0, 480), 480);
     }

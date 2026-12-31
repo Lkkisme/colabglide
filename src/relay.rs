@@ -1,4 +1,6 @@
-use crate::cli_client::{ColabCliConfig, GpuSpec, ProvisionOutcome, ReconcileResult, SessionEntry};
+use crate::cli_client::{
+    kill_child_tree, ColabCliConfig, GpuSpec, ProvisionOutcome, ReconcileResult, SessionEntry,
+};
 use crate::state::{
     compute_drain_budget_secs, compute_lease_ttl_secs, now_unix_secs, prune_old_snapshots,
     shared_account_lock_dir, AccountLockGuard, CheckpointManifest, RelayLedger, RelayPhase,
@@ -451,10 +453,14 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
     let mut last_sync = Instant::now();
     let mut ckpt_dirty = false;
     let mut last_acked_fp = ctx.initial_acked_fp.clone();
+    let mut pending_fp: Option<String> = None;
     let sync_interval = Duration::from_secs(cfg.sync_interval_secs.max(3));
     // Bounded server-side exec slice keeps the exclusive `colab ssh` slot 100% free for pulls/drain,
     // drives true host-originated heartbeat renewals, and ensures a stale cell self-exits quickly.
+    // With `lease_ttl_secs >= 120`, `slice_secs + slice_buffer <= lease_ttl_secs / 2`, leaving ample
+    // margin for connect overhead so watchdog never falsely fires during normal slice rollover.
     let slice_secs = (ctx.lease_ttl_secs / 4).clamp(15, 45);
+    let slice_buffer_secs = (ctx.lease_ttl_secs / 4).clamp(15, 30);
 
     loop {
         slice_seq += 1;
@@ -499,13 +505,14 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
         let mut saw_eof = false;
         // Host-side slice ceiling defeats silent half-open WebSocket hangs on #106 token expiry
         // so the host always breaks out, reattaches, and refreshes heartbeat before lease_ttl_secs.
-        let mut slice_deadline = Instant::now() + Duration::from_secs(slice_secs + 30);
+        let mut slice_deadline =
+            Instant::now() + Duration::from_secs(slice_secs + slice_buffer_secs);
 
         loop {
             if Instant::now() >= slice_deadline {
                 eprintln!(
                     "[colabglide] Follow slice exceeded host ceiling ({}s); resetting stream to verify liveness and renew heartbeat...",
-                    slice_secs + 30
+                    slice_secs + slice_buffer_secs
                 );
                 break;
             }
@@ -562,20 +569,27 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
                     Ok(Some(path)) => {
                         *ctx.checkpoints_committed += 1;
                         *ctx.latest_snapshot = Some(path);
+                        if let Some(fp) = pending_fp.take() {
+                            last_acked_fp = fp;
+                        }
                         ckpt_dirty = false;
+                        // Extend slice deadline ONLY after a verified pull (PULL_ACTIVE kept watchdog alive).
+                        slice_deadline += sync_start.elapsed();
                     }
                     Ok(None) => {
+                        // Do NOT advance `last_acked_fp` on empty/transient pull so next slice
+                        // re-emits `[CG_CKPT_DIRTY]` if the checkpoint files are still on disk.
                         ckpt_dirty = false;
+                        slice_deadline += sync_start.elapsed();
                     }
                     Err(e) => {
-                        // Keep ckpt_dirty = true so the next interval retries the missed checkpoint.
+                        // Keep `ckpt_dirty = true` and do NOT extend `slice_deadline` on failed pull
+                        // (SSH may have stalled before `cmd_pull` pulsed `PULL_ACTIVE`).
                         eprintln!(
                             "[colabglide] Periodic checkpoint sync warning (will retry): {e}"
                         );
                     }
                 }
-                let sync_elapsed = sync_start.elapsed();
-                slice_deadline += sync_elapsed;
                 last_sync = Instant::now();
             }
 
@@ -586,7 +600,7 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
                             .split_whitespace()
                             .find_map(|tok| tok.strip_prefix("fp="))
                         {
-                            last_acked_fp = fp.to_string();
+                            pending_fp = Some(fp.to_string());
                         }
                         ckpt_dirty = true;
                     } else if line.trim() == "[CG_SLICE_DONE]" {
@@ -619,15 +633,28 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
             }
         }
 
-        if saw_eof {
+        // On clean slice rollover or receipt, give `colab exec` up to 2s to exit cleanly
+        // so normal 45s rollovers join reader threads with zero leaked grandchildren/threads.
+        let mut exited_cleanly = saw_eof;
+        if !exited_cleanly && (slice_completed_cleanly || received_receipt.is_some()) {
+            let grace_end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < grace_end {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited_cleanly = true;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+        }
+        if exited_cleanly {
             let _ = child.wait();
             let _ = t_out.join();
             let _ = t_err.join();
         } else {
-            let _ = child.kill();
-            let _ = child.wait();
-            // Detach reader threads after forced kill so inherited Windows grandchild pipe
-            // handles cannot deadlock slice rollover or teardown.
+            kill_child_tree(&mut child);
             drop(t_out);
             drop(t_err);
         }

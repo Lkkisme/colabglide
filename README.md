@@ -60,7 +60,7 @@ Running multi-day jobs on paid Colab GPUs has a handful of subtle failure modes 
    Rejects invalid `:hm` requests on single-shape GPUs (`H100`, `G4`, `L4`) before calling Colab, then runs `nvidia-smi` right after allocation so an A100 40 GiB instance is released immediately when `--min-vram-gb 80` is set.
 
 3. **In-VM monotonic dead-man's switch**
-   Every VM runs a lightweight stdlib watchdog keyed to `time.monotonic()`. If your laptop sleeps, crashes, or loses Wi-Fi and heartbeats stop past the dynamic lease TTL (`max(45s, 3600 * max_waste_cu / rate_cu_hr - 15s)`, capped at `1800s`), the VM posts `POST http://$TBE_RUNTIME_ADDR/unassign` to release itself.
+   Every VM runs a lightweight stdlib watchdog keyed to `time.monotonic()`. If your laptop sleeps, crashes, or loses Wi-Fi and heartbeats stop past the dynamic lease TTL (`max(120s, 3600 * max_waste_cu / rate_cu_hr - 15s)`, capped at `1800s`), the VM posts `POST http://$TBE_RUNTIME_ADDR/unassign` to release itself.
 
 4. **Verified SSH checkpoint transfer (no `rclone` inside Colab)**
    Transfers code and finalized checkpoints directly over `colab ssh` without `--proxy-mode` (so a vanished session never implicitly spawns a second billable VM). Uploads verify a 76-byte SHA-256 commit trailer before unpacking. Pulls skip `.tmp`/`.part`/symlinks and commit locally through an atomic, monotonically fenced `(epoch, seq)` manifest.
