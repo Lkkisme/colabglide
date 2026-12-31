@@ -1,0 +1,31 @@
+[package]
+name = "colabglide"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Unattended >24h Google Colab GPU/CPU auto-relay CLI for continuous training across 12h/24h runtime limits with orphan-VM defense, VRAM verification, and monotonic checkpoint commits."
+repository = "https://github.com/Lkkisme/colabglide"
+keywords = ["colab", "gpu", "h100", "training", "checkpoint"]
+categories = ["command-line-utilities", "science"]
+
+[[bin]]
+name = "colabglide"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
+flate2 = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3.15"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
