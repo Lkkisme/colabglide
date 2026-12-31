@@ -99,18 +99,41 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-fn should_skip_upload_entry(name: &str) -> bool {
-    matches!(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadFilterMode {
+    /// Filtered workspace upload: excludes VCS/env directories (`.git`, `__pycache__`,
+    /// `.venv`, `node_modules`, `.colabglide`), Cargo/cache `target/` directories, and
+    /// ColabGlide staging prefixes (`.tmp*`, `.staging*`).
+    Workspace,
+    /// Verbatim checkpoint restore: skips zero regular files or subdirectories so
+    /// pull -> push preserves exact bijection with `CheckpointManifest.files`.
+    Verbatim,
+}
+
+fn should_skip_workspace_entry(name: &str, cur: &Path, entry_path: &Path, is_dir: bool) -> bool {
+    if name.starts_with(".tmp") || name.starts_with(".staging") {
+        return true;
+    }
+    if !is_dir {
+        return false;
+    }
+    if matches!(
         name,
-        ".git" | "target" | "__pycache__" | ".venv" | "node_modules" | ".colabglide"
-    ) || name.starts_with(".tmp")
-        || name.starts_with(".staging")
+        ".git" | "__pycache__" | ".venv" | "node_modules" | ".colabglide"
+    ) {
+        return true;
+    }
+    if name == "target" {
+        return cur.join("Cargo.toml").is_file() || entry_path.join("CACHEDIR.TAG").is_file();
+    }
+    false
 }
 
 fn append_dir_recursive<W: Write>(
     builder: &mut tar::Builder<W>,
     base: &Path,
     cur: &Path,
+    filter: UploadFilterMode,
     count: &mut usize,
 ) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(cur)
@@ -120,19 +143,21 @@ fn append_dir_recursive<W: Write>(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if should_skip_upload_entry(&name) {
-            continue;
-        }
         let p = entry.path();
         let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() {
+            continue;
+        }
+        if filter == UploadFilterMode::Workspace
+            && should_skip_workspace_entry(&name, cur, &p, meta.is_dir())
+        {
             continue;
         }
         let rel = p.strip_prefix(base).map_err(|e| e.to_string())?;
         validate_safe_rel_path(rel)?;
         if meta.is_dir() {
             builder.append_dir(rel, &p).map_err(|e| e.to_string())?;
-            append_dir_recursive(builder, base, &p, count)?;
+            append_dir_recursive(builder, base, &p, filter, count)?;
         } else if meta.is_file() {
             builder
                 .append_path_with_name(&p, rel)
@@ -150,6 +175,7 @@ pub fn push_dir_via_ssh(
     session_name: &str,
     local_src: &Path,
     remote_dst: &str,
+    filter: UploadFilterMode,
 ) -> Result<(String, usize), String> {
     if !local_src.is_dir() {
         return Err(format!(
@@ -210,7 +236,9 @@ pub fn push_dir_via_ssh(
         {
             let mut tb = tar::Builder::new(&mut gz);
             tb.follow_symlinks(false);
-            if let Err(e) = append_dir_recursive(&mut tb, &src_owned, &src_owned, &mut count) {
+            if let Err(e) =
+                append_dir_recursive(&mut tb, &src_owned, &src_owned, filter, &mut count)
+            {
                 if e.contains("stream receiver closed") {
                     pipe_closed_prod.store(true, Ordering::Release);
                 }
@@ -440,6 +468,76 @@ mod tests {
         assert_eq!(
             fs::read(dst.path().join("ckpt/model.bin")).unwrap(),
             b"weights-v1-exact-bytes"
+        );
+    }
+
+    #[test]
+    fn verbatim_preserves_all_entries_while_workspace_scopes_target_and_vcs() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+
+        // ML checkpoint / data structures using "target" (must NEVER be dropped in Verbatim,
+        // nor dropped in Workspace unless target/ is an actual Cargo/cache build directory).
+        fs::create_dir_all(base.join("models/target")).unwrap();
+        fs::write(base.join("models/target/encoder.pt"), b"dino-target").unwrap();
+        fs::write(base.join("target"), b"regular-file-named-target").unwrap();
+        fs::create_dir_all(base.join("rust_pkg/target")).unwrap();
+        fs::write(base.join("rust_pkg/Cargo.toml"), b"[package]\nname=\"x\"\n").unwrap();
+        fs::write(base.join("rust_pkg/target/build.o"), b"obj").unwrap();
+        fs::create_dir_all(base.join(".git")).unwrap();
+        fs::write(base.join(".git/HEAD"), b"ref").unwrap();
+        fs::write(base.join(".tmp_partial"), b"tmp").unwrap();
+
+        // Verbatim mode: 100% of regular files conserved (6 files).
+        let mut raw_verbatim = Vec::new();
+        let mut v_count = 0usize;
+        {
+            let gz = GzEncoder::new(&mut raw_verbatim, Compression::fast());
+            let mut tb = tar::Builder::new(gz);
+            append_dir_recursive(
+                &mut tb,
+                base,
+                base,
+                UploadFilterMode::Verbatim,
+                &mut v_count,
+            )
+            .unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let dst_v = tempfile::tempdir().unwrap();
+        let (_, v_files) = unpack_verified_tar_gz(&raw_verbatim[..], dst_v.path()).unwrap();
+        assert_eq!(v_count, 6);
+        assert_eq!(v_files.len(), 6);
+        assert!(v_files
+            .iter()
+            .any(|f| f.rel_path == "models/target/encoder.pt"));
+        assert!(v_files.iter().any(|f| f.rel_path == "target"));
+        assert!(v_files.iter().any(|f| f.rel_path == ".tmp_partial"));
+
+        // Workspace mode: skips .git/, .tmp_partial, and Cargo rust_pkg/target/,
+        // while keeping models/target/encoder.pt, regular file "target", and rust_pkg/Cargo.toml.
+        let mut raw_ws = Vec::new();
+        let mut ws_count = 0usize;
+        {
+            let gz = GzEncoder::new(&mut raw_ws, Compression::fast());
+            let mut tb = tar::Builder::new(gz);
+            append_dir_recursive(
+                &mut tb,
+                base,
+                base,
+                UploadFilterMode::Workspace,
+                &mut ws_count,
+            )
+            .unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let dst_ws = tempfile::tempdir().unwrap();
+        let (_, ws_files) = unpack_verified_tar_gz(&raw_ws[..], dst_ws.path()).unwrap();
+        let ws_paths: Vec<&str> = ws_files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(ws_count, 3);
+        assert_eq!(
+            ws_paths,
+            vec!["models/target/encoder.pt", "rust_pkg/Cargo.toml", "target"]
         );
     }
 }

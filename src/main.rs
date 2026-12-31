@@ -111,7 +111,7 @@ struct RelayArgs {
     #[arg(long, default_value_t = 1.5)]
     max_waste_cu: f64,
 
-    /// Refuse to provision new GPUs once Compute Unit balance drops to or below this floor.
+    /// Refuse to provision new runtimes once Compute Unit balance drops to or below this floor (`0` disables).
     #[arg(long, default_value_t = 5.0)]
     cu_floor: f64,
 

@@ -259,25 +259,36 @@ pub fn prune_old_snapshots(
     Ok(removed)
 }
 
-/// Closed-form lease TTL bounding worst-case wasted Compute Units if host loses power/Wi-Fi:
-/// `TTL = max(3 * poll_s, 3600 * max_waste_cu / rate_cu_hr - poll_s)`.
+/// Closed-form lease TTL bounding worst-case wasted Compute Units if host loses power/Wi-Fi,
+/// clamped to `[max(120, ceil(3 * max(poll_s, 5))), 1800]` seconds (or `max(fallback, min_ttl)`
+/// when `rate_cu_per_hr` or `max_waste_cu` is not strictly positive and finite).
 pub fn compute_lease_ttl_secs(
     max_waste_cu: f64,
     rate_cu_per_hr: f64,
     poll_secs: f64,
     fallback_ttl_secs: u64,
 ) -> u64 {
-    let min_ttl = ((3.0 * poll_secs.max(5.0)).ceil() as u64).max(120);
-    if rate_cu_per_hr <= 0.05 || max_waste_cu <= 0.0 {
+    let poll = if poll_secs.is_finite() {
+        poll_secs.max(5.0)
+    } else {
+        5.0
+    };
+    let min_ttl = ((3.0 * poll).ceil() as u64).max(120);
+    if !rate_cu_per_hr.is_finite()
+        || rate_cu_per_hr <= 0.0
+        || !max_waste_cu.is_finite()
+        || max_waste_cu <= 0.0
+    {
         return fallback_ttl_secs.max(min_ttl);
     }
-    let raw = (3600.0 * max_waste_cu / rate_cu_per_hr) - poll_secs;
+    let raw = (3600.0 * max_waste_cu / rate_cu_per_hr) - poll;
     let clamped = raw.clamp(min_ttl as f64, 1800.0);
     clamped.round() as u64
 }
 
 /// Compute graceful drain deadline in seconds from generation start, accounting for both
-/// package lifetime budget (`max_hours`) and remaining CU balance above `cu_floor`.
+/// wall-clock lifetime budget (`max_hours`) and remaining CU balance above `cu_floor`
+/// whenever both `balance_cu` and a strictly positive finite `rate_cu_per_hr > 0.0` are known.
 pub fn compute_drain_budget_secs(
     max_hours: f64,
     balance_cu: Option<f64>,
@@ -287,9 +298,14 @@ pub fn compute_drain_budget_secs(
 ) -> u64 {
     let time_budget = (max_hours.max(0.005) * 3600.0).round() as u64;
     let cu_budget = match (balance_cu, rate_cu_per_hr) {
-        (Some(bal), Some(rate)) if rate > 0.05 => {
+        (Some(bal), Some(rate)) if bal.is_finite() && rate.is_finite() && rate > 0.0 => {
             let usable = (bal - cu_floor).max(0.0);
-            ((usable / rate) * 3600.0).floor() as u64
+            let secs = (usable / rate) * 3600.0;
+            if secs.is_finite() && secs < u64::MAX as f64 {
+                secs.floor() as u64
+            } else {
+                u64::MAX
+            }
         }
         _ => u64::MAX,
     };
@@ -337,6 +353,11 @@ mod tests {
         // 11.5h limit vs 10 CU remaining at 10 CU/hr with 2 CU floor -> 0.8h (2880s) - 300s = 2580s
         let secs = compute_drain_budget_secs(11.5, Some(10.0), 2.0, Some(10.0), 300);
         assert_eq!(secs, 2580);
+        // Low positive paid-CPU burn rate (e.g. 0.04 CU/hr) must still be enforced without a 0.05 cutoff.
+        let low_rate_secs = compute_drain_budget_secs(1000.0, Some(10.0), 0.0, Some(0.04), 0);
+        assert_eq!(low_rate_secs, 900_000);
+        // Low positive rate also computes TTL from formula (clamped to 1800s upper bound).
+        assert_eq!(compute_lease_ttl_secs(1.5, 0.04, 15.0, 480), 1800);
     }
 
     #[test]
