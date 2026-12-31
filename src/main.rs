@@ -368,10 +368,13 @@ fn real_main() -> Result<(), String> {
                 state_dir.unwrap_or_else(|| PathBuf::from(".colabglide").join(&job));
 
             let cancel = Arc::new(AtomicBool::new(false));
+            let force_cancel = Arc::new(AtomicBool::new(false));
             let cancel_sig = Arc::clone(&cancel);
+            let force_sig = Arc::clone(&force_cancel);
             let _ = ctrlc::set_handler(move || {
                 if cancel_sig.swap(true, Ordering::AcqRel) {
-                    eprintln!("\n[colabglide] Second Ctrl+C received; waiting for active lease cleanup...");
+                    force_sig.store(true, Ordering::Release);
+                    eprintln!("\n[colabglide] Second Ctrl+C received; force-aborting in-flight checkpoint pull and releasing VM...");
                 } else {
                     eprintln!("\n[colabglide] Ctrl+C received; draining remote job, pulling checkpoint, and stopping VM...");
                 }
@@ -401,7 +404,7 @@ fn real_main() -> Result<(), String> {
                 extra_env,
                 verbose_heartbeats,
             };
-            let summary = run_relay(&cli_cfg, &relay_cfg, cancel)?;
+            let summary = run_relay(&cli_cfg, &relay_cfg, cancel, force_cancel)?;
             println!(
                 "\n[colabglide] Finished job={} outcome={} generations={} final_epoch={} checkpoints_committed={}",
                 summary.job_id,

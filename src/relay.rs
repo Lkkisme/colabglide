@@ -6,7 +6,10 @@ use crate::state::{
     compute_drain_budget_secs, compute_lease_ttl_secs, now_unix_secs, prune_old_snapshots,
     shared_account_lock_dir, AccountLockGuard, CheckpointManifest, RelayLedger, RelayPhase,
 };
-use crate::transfer::{pull_dir_via_ssh, push_dir_via_ssh, UploadFilterMode};
+use crate::transfer::{
+    pull_dir_via_ssh, push_dir_via_ssh, IncrementalBase, UploadFilterMode,
+    DEFAULT_TRANSFER_STALL_SECS,
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +17,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -175,6 +178,7 @@ impl<'a> SessionLeaseGuard<'a> {
         if res.is_ok() {
             self.ledger.session_name = None;
             self.ledger.active_endpoint = None;
+            self.ledger.phase = RelayPhase::Idle;
             let _ = self.ledger.save(&self.ledger_path);
         } else {
             // Re-arm so Drop gets a last chance on unwind if release_now failed transiently.
@@ -193,6 +197,7 @@ impl Drop for SessionLeaseGuard<'_> {
             } else {
                 self.ledger.session_name = None;
                 self.ledger.active_endpoint = None;
+                self.ledger.phase = RelayPhase::Idle;
                 let _ = self.ledger.save(&self.ledger_path);
             }
         }
@@ -318,6 +323,7 @@ fn sync_checkpoint_now(
     epoch: u64,
     seq: &mut u64,
     manifest_path: &Path,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Option<PathBuf>, String> {
     let next_seq = *seq + 1;
     let snapshots_root = cfg.state_dir.join("snapshots");
@@ -327,15 +333,35 @@ fn sync_checkpoint_now(
         ".staging_e{epoch:04}_s{next_seq:04}_{}",
         now_unix_secs()
     ));
-    let pull_res = pull_dir_via_ssh(cli, session_name, &cfg.remote_ckpt, &staging);
-    let (archive_sha, files) = match pull_res {
+    let prev_manifest = CheckpointManifest::load(manifest_path)?;
+    let prev_snap_dir = prev_manifest
+        .as_ref()
+        .map(|m| snapshots_root.join(&m.snapshot_rel_dir))
+        .filter(|p| p.is_dir());
+    let base = match (&prev_manifest, &prev_snap_dir) {
+        (Some(m), Some(dir)) if !m.files.is_empty() => Some(IncrementalBase {
+            manifest: m,
+            snapshot_dir: dir.as_path(),
+        }),
+        _ => None,
+    };
+    let pull_res = pull_dir_via_ssh(
+        cli,
+        session_name,
+        &cfg.remote_ckpt,
+        &staging,
+        base.as_ref(),
+        cancel,
+        DEFAULT_TRANSFER_STALL_SECS,
+    );
+    let outcome = match pull_res {
         Ok(ok) => ok,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(e);
         }
     };
-    if files.is_empty() {
+    if outcome.files.is_empty() {
         let _ = fs::remove_dir_all(&staging);
         return Ok(None);
     }
@@ -357,18 +383,28 @@ fn sync_checkpoint_now(
         epoch,
         seq: next_seq,
         snapshot_rel_dir: rel_dir.clone(),
-        archive_sha256: archive_sha,
-        files,
+        archive_sha256: outcome.archive_sha256,
+        files: outcome.files,
         committed_at: now_unix_secs(),
     };
     manifest.commit(manifest_path)?;
     *seq = next_seq;
     let _ = prune_old_snapshots(&snapshots_root, cfg.keep_checkpoints, &rel_dir);
-    eprintln!(
-        "[colabglide] Committed checkpoint epoch={epoch} seq={next_seq} ({} files) -> {}",
-        manifest.files.len(),
-        final_dir.display()
-    );
+    if outcome.reused_count > 0 {
+        eprintln!(
+            "[colabglide] Committed checkpoint epoch={epoch} seq={next_seq} ({} files: {} downloaded, {} hardlink-reused) -> {}",
+            manifest.files.len(),
+            outcome.downloaded_count,
+            outcome.reused_count,
+            final_dir.display()
+        );
+    } else {
+        eprintln!(
+            "[colabglide] Committed checkpoint epoch={epoch} seq={next_seq} ({} files) -> {}",
+            manifest.files.len(),
+            final_dir.display()
+        );
+    }
     Ok(Some(final_dir))
 }
 
@@ -379,19 +415,33 @@ fn sync_checkpoint_with_retries(
     epoch: u64,
     seq: &mut u64,
     manifest_path: &Path,
+    force_cancel: &Arc<AtomicBool>,
 ) -> Result<Option<PathBuf>, String> {
     let delays = [0u64, 3, 8];
     let mut last_err = String::new();
     for (idx, &delay_s) in delays.iter().enumerate() {
+        if force_cancel.load(Ordering::Acquire) {
+            return Err("Final checkpoint pull force-cancelled by user".to_string());
+        }
         if delay_s > 0 {
             eprintln!(
                 "[colabglide] Retrying final checkpoint pull (attempt {}/{}) in {delay_s}s...",
                 idx + 1,
                 delays.len()
             );
-            thread::sleep(Duration::from_secs(delay_s));
+            if !sleep_interruptible(Duration::from_secs(delay_s), force_cancel) {
+                return Err("Final checkpoint pull force-cancelled by user".to_string());
+            }
         }
-        match sync_checkpoint_now(cli, session_name, cfg, epoch, seq, manifest_path) {
+        match sync_checkpoint_now(
+            cli,
+            session_name,
+            cfg,
+            epoch,
+            seq,
+            manifest_path,
+            force_cancel,
+        ) {
             Ok(res) => return Ok(res),
             Err(e) => {
                 eprintln!(
@@ -414,7 +464,8 @@ enum FollowEvent {
 enum FollowOutcome {
     Receipt(RemoteReceipt),
     Preempted,
-    Interrupted,
+    Interrupted { safe_to_pull: bool },
+    DrainUnconfirmed,
 }
 
 struct FollowCtx<'a> {
@@ -447,21 +498,25 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
     let ledger_path = ctx.ledger_path;
 
     let mut drain_sent = false;
-    let mut drain_sent_at: Option<Instant> = None;
+    let drain_done = Arc::new(AtomicBool::new(false));
+    let drain_confirmed = Arc::new(AtomicBool::new(false));
+    let drain_receipt: Arc<Mutex<Option<RemoteReceipt>>> = Arc::new(Mutex::new(None));
+    let mut drain_done_seen_at: Option<Instant> = None;
     let mut drain_guard = JoinOnDrop(None);
     let mut reattach_count = 0u32;
+    let mut slice_spawn_failures = 0u32;
     let mut slice_seq = 0u64;
     let mut last_sync = Instant::now();
     let mut ckpt_dirty = false;
     let mut last_acked_fp = ctx.initial_acked_fp.clone();
     let mut pending_fp: Option<String> = None;
     let sync_interval = Duration::from_secs(cfg.sync_interval_secs.max(3));
-    // Bounded server-side exec slice keeps the exclusive `colab ssh` slot 100% free for pulls/drain,
-    // drives true host-originated heartbeat renewals, and ensures a stale cell self-exits quickly.
-    // With `lease_ttl_secs >= 120`, `slice_secs + slice_buffer <= lease_ttl_secs / 2`, leaving ample
-    // margin for connect overhead so watchdog never falsely fires during normal slice rollover.
-    let slice_secs = (ctx.lease_ttl_secs / 4).clamp(15, 45);
-    let slice_buffer_secs = (ctx.lease_ttl_secs / 4).clamp(15, 30);
+    // Single-variable closed-form ceiling for all `lease_ttl_secs >= 120`:
+    //   `slice_secs = (ttl / 6).clamp(15, 30)` and `slice_ceiling_secs = 2 * slice_secs + 15`.
+    // Guarantees BOTH full leftover-cell absorption `[55s, 75s]` AND worst-case two-beat gap
+    // `3 * slice_secs + 30 <= 0.75 * lease_ttl_secs` (`>= 30s` reconnect margin even at 120s TTL).
+    let slice_secs = (ctx.lease_ttl_secs / 6).clamp(15, 30);
+    let slice_ceiling_secs = 2 * slice_secs + 15;
 
     loop {
         slice_seq += 1;
@@ -470,14 +525,33 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
             eprintln!("[CG_HOST_SLICE] beat={beat_token} max_secs={slice_secs}");
         }
         let poll_s = (cfg.sync_interval_secs as f64 / 2.0).clamp(1.0, 5.0);
-        let (mut child, _tmp_guard) = cli.spawn_follow_slice(
+        let (mut child, _tmp_guard) = match cli.spawn_follow_slice(
             session_name,
             &cfg.remote_ckpt,
             poll_s,
             slice_secs,
             &beat_token,
             &last_acked_fp,
-        )?;
+        ) {
+            Ok(pair) => {
+                slice_spawn_failures = 0;
+                pair
+            }
+            Err(e) => {
+                slice_spawn_failures += 1;
+                if slice_spawn_failures >= 3 {
+                    drain_guard.join_now();
+                    return Err(format!(
+                        "Failed spawning follow slice 3 consecutive times: {e}"
+                    ));
+                }
+                eprintln!(
+                    "[colabglide] Transient follow slice spawn warning ({slice_spawn_failures}/3): {e}; retrying..."
+                );
+                let _ = sleep_interruptible(Duration::from_secs(3), cancel);
+                continue;
+            }
+        };
         let stdout_pipe = child.stdout.take().ok_or("Missing follow stdout")?;
         let stderr_pipe = child.stderr.take().ok_or("Missing follow stderr")?;
 
@@ -502,18 +576,16 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
 
         let mut received_receipt: Option<RemoteReceipt> = None;
         let mut slice_completed_cleanly = false;
-        let mut hard_drain_expired = false;
+        let mut drain_grace_finished = false;
         let mut saw_eof = false;
         // Host-side slice ceiling defeats silent half-open WebSocket hangs on #106 token expiry
         // so the host always breaks out, reattaches, and refreshes heartbeat before lease_ttl_secs.
-        let mut slice_deadline =
-            Instant::now() + Duration::from_secs(slice_secs + slice_buffer_secs);
+        let mut slice_deadline = Instant::now() + Duration::from_secs(slice_ceiling_secs);
 
         loop {
             if Instant::now() >= slice_deadline {
                 eprintln!(
-                    "[colabglide] Follow slice exceeded host ceiling ({}s); resetting stream to verify liveness and renew heartbeat...",
-                    slice_secs + slice_buffer_secs
+                    "[colabglide] Follow slice exceeded host ceiling ({slice_ceiling_secs}s); resetting stream to verify liveness and renew heartbeat..."
                 );
                 break;
             }
@@ -522,7 +594,6 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
             let user_cancel = cancel.load(Ordering::Acquire);
             if !drain_sent && (Instant::now() >= drain_deadline || user_cancel) {
                 drain_sent = true;
-                drain_sent_at = Some(Instant::now());
                 ctx.ledger.phase = RelayPhase::Draining;
                 let _ = ctx.ledger.save(ledger_path);
                 let reason = if user_cancel {
@@ -537,36 +608,87 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
                 let cli_clone = cli.clone();
                 let sess_owned = session_name.to_string();
                 let grace = cfg.drain_grace_secs;
+                let done_bg = Arc::clone(&drain_done);
+                let confirmed_bg = Arc::clone(&drain_confirmed);
+                let receipt_bg = Arc::clone(&drain_receipt);
                 drain_guard = JoinOnDrop(Some(thread::spawn(move || {
                     let arg = grace.to_string();
-                    match cli_clone.run_ssh_agent_op(
-                        &sess_owned,
-                        "drain",
-                        &arg,
-                        Duration::from_secs(grace + 30),
-                    ) {
-                        Ok((_, out, _)) if !out.trim().is_empty() => {
-                            eprintln!("[colabglide] remote drain: {}", out.trim());
+                    let delays = [0u64, 5, 10];
+                    for (idx, &delay_s) in delays.iter().enumerate() {
+                        if delay_s > 0 {
+                            let _ = cli_clone.list_sessions_with_retry(2);
+                            thread::sleep(Duration::from_secs(delay_s));
                         }
-                        Ok(_) => {}
-                        Err(e) => {
-                            eprintln!("[colabglide] remote drain warning: {e}");
+                        match cli_clone.run_ssh_agent_op(
+                            &sess_owned,
+                            "drain",
+                            &arg,
+                            Duration::from_secs(grace + 30),
+                        ) {
+                            Ok((0, out, _))
+                                if out.contains("CG_DRAINED_CLEAN")
+                                    || out.contains("CG_DRAINED_FORCED") =>
+                            {
+                                if let Some(json_str) = out
+                                    .lines()
+                                    .find_map(|l| l.trim().strip_prefix("CG_DRAINED_RECEIPT="))
+                                {
+                                    if let Ok(rec) =
+                                        serde_json::from_str::<RemoteReceipt>(json_str.trim())
+                                    {
+                                        if let Ok(mut slot) = receipt_bg.lock() {
+                                            *slot = Some(rec);
+                                        }
+                                    }
+                                }
+                                confirmed_bg.store(true, Ordering::Release);
+                                eprintln!("[colabglide] remote drain: {}", out.trim());
+                                done_bg.store(true, Ordering::Release);
+                                return;
+                            }
+                            Ok((code, out, err)) => {
+                                eprintln!(
+                                    "[colabglide] remote drain attempt {}/{} unconfirmed (exit {code}): {} {}",
+                                    idx + 1,
+                                    delays.len(),
+                                    out.trim(),
+                                    err.trim()
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[colabglide] remote drain attempt {}/{} failed: {e}",
+                                    idx + 1,
+                                    delays.len()
+                                );
+                            }
                         }
                     }
+                    done_bg.store(true, Ordering::Release);
                 })));
             }
 
-            if let Some(sent_at) = drain_sent_at {
-                if sent_at.elapsed() >= Duration::from_secs(cfg.drain_grace_secs + 45) {
-                    eprintln!("[colabglide] Drain hard ceiling elapsed; closing follow stream.");
-                    hard_drain_expired = true;
+            if drain_done.load(Ordering::Acquire) {
+                let seen = *drain_done_seen_at.get_or_insert_with(Instant::now);
+                // Grant `cmd_follow` a 5s flush window (covering its 2s poll period) to drain
+                // remaining job.log tail and deliver `[CG_RECEIPT]` before closing out.
+                if seen.elapsed() >= Duration::from_secs(5) {
+                    drain_grace_finished = true;
                     break;
                 }
             }
 
             if ckpt_dirty && !drain_sent && last_sync.elapsed() >= sync_interval {
                 let sync_start = Instant::now();
-                match sync_checkpoint_now(cli, session_name, cfg, epoch, ctx.seq, manifest_path) {
+                match sync_checkpoint_now(
+                    cli,
+                    session_name,
+                    cfg,
+                    epoch,
+                    ctx.seq,
+                    manifest_path,
+                    cancel,
+                ) {
                     Ok(Some(path)) => {
                         *ctx.checkpoints_committed += 1;
                         *ctx.latest_snapshot = Some(path);
@@ -665,17 +787,26 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
             return Ok(FollowOutcome::Receipt(rec));
         }
 
-        if hard_drain_expired {
+        if drain_grace_finished {
             drain_guard.join_now();
-            if cancel.load(Ordering::Acquire) {
-                return Ok(FollowOutcome::Interrupted);
+            if let Some(rec) = drain_receipt.lock().ok().and_then(|mut s| s.take()) {
+                return Ok(FollowOutcome::Receipt(rec));
             }
-            return Ok(FollowOutcome::Receipt(RemoteReceipt {
-                exit_code: 143,
-                stage: "train".to_string(),
-                done: false,
-                drained: true,
-            }));
+            let confirmed = drain_confirmed.load(Ordering::Acquire);
+            if cancel.load(Ordering::Acquire) {
+                return Ok(FollowOutcome::Interrupted {
+                    safe_to_pull: confirmed,
+                });
+            }
+            if confirmed {
+                return Ok(FollowOutcome::Receipt(RemoteReceipt {
+                    exit_code: 143,
+                    stage: "train".to_string(),
+                    done: false,
+                    drained: true,
+                }));
+            }
+            return Ok(FollowOutcome::DrainUnconfirmed);
         }
 
         // Normal bounded slice rollover: immediately start next slice with a fresh host beat.
@@ -686,10 +817,10 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
 
         // Unexpected EOF without receipt or clean slice rollover -> #106 check via `colab sessions`
         // (also refreshes proxy token). NEVER treat a transient API error as dead VM!
-        let sessions = cli.list_sessions_with_retry(3).map_err(|e| {
+        let sessions = cli.list_sessions_with_retry(4).map_err(|e| {
             drain_guard.join_now();
             format!(
-                "Follow stream closed and `colab sessions` failed 3 retries (refusing to assume VM dead and risk double-billing): {e}"
+                "Follow stream closed and `colab sessions` failed 4 retries (refusing to assume VM dead and risk double-billing): {e}"
             )
         })?;
         let still_alive = sessions
@@ -706,8 +837,13 @@ fn stream_until_done_or_preempted(ctx: &mut FollowCtx<'_>) -> Result<FollowOutco
         }
 
         drain_guard.join_now();
+        if let Some(rec) = drain_receipt.lock().ok().and_then(|mut s| s.take()) {
+            return Ok(FollowOutcome::Receipt(rec));
+        }
         if cancel.load(Ordering::Acquire) {
-            return Ok(FollowOutcome::Interrupted);
+            return Ok(FollowOutcome::Interrupted {
+                safe_to_pull: drain_confirmed.load(Ordering::Acquire),
+            });
         }
         return Ok(FollowOutcome::Preempted);
     }
@@ -717,6 +853,7 @@ pub fn run_relay(
     cli: &ColabCliConfig,
     cfg: &RelayConfig,
     cancel: Arc<AtomicBool>,
+    force_cancel: Arc<AtomicBool>,
 ) -> Result<RelaySummary, String> {
     if cfg.gpus.is_empty() {
         return Err("At least one accelerator must be specified via --gpus".to_string());
@@ -794,28 +931,13 @@ pub fn run_relay(
             && consecutive_provision_failures >= cfg.max_provision_retries
         {
             return Err(format!(
-                "Exhausted {} consecutive runtime allocation attempts across all requested accelerators; aborting cleanly.",
+                "Exhausted {} consecutive runtime allocation/startup attempts across all requested accelerators; aborting cleanly.",
                 cfg.max_provision_retries
             ));
         }
 
-        // Query live CU balance before provisioning whenever --cu-floor > 0 (all runtime specs).
-        if cfg.cu_floor > 0.0 {
-            let u = cli.usage_with_retry(3).map_err(|e| {
-                format!(
-                    "Failed verifying Compute Unit balance before runtime allocation (--cu-floor {:.2}): {e}",
-                    cfg.cu_floor
-                )
-            })?;
-            if !u.balance_cu.is_finite() || u.balance_cu <= cfg.cu_floor {
-                return Err(format!(
-                    "Compute unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); refusing to provision runtime.",
-                    u.balance_cu, cfg.cu_floor
-                ));
-            }
-        }
-
-        // Select next GPU from waterfall with cooldown respect.
+        // Select next accelerator from waterfall with cooldown respect FIRST so free standard
+        // CPU specs are not blocked by a CU-billed balance check.
         let pool_idx = match scheduler.pick(Instant::now()) {
             Ok(idx) => idx,
             Err((idx, wait_dur)) => {
@@ -832,8 +954,47 @@ pub fn run_relay(
         };
         let spec = scheduler.specs[pool_idx].clone();
 
+        // Query live CU balance before provisioning whenever the selected spec is CU-billed
+        // (any GPU or CPU:hm) and --cu-floor > 0. Transient API errors retry; genuine low
+        // balance aborts immediately.
+        if spec.is_billed() && cfg.cu_floor > 0.0 {
+            let u = match cli.usage_with_retry(3) {
+                Ok(u) => u,
+                Err(e) => {
+                    consecutive_provision_failures += 1;
+                    eprintln!(
+                        "[colabglide] Transient CU balance query error before allocating {} (attempt {}): {e}; retrying in 10s...",
+                        spec, consecutive_provision_failures
+                    );
+                    if !sleep_interruptible(Duration::from_secs(10), &cancel) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if !u.balance_cu.is_finite() || u.balance_cu <= cfg.cu_floor {
+                return Err(format!(
+                    "Compute unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); refusing to provision billed runtime {}.",
+                    u.balance_cu, cfg.cu_floor, spec
+                ));
+            }
+        }
+
         // Snapshot S_before BEFORE single-shot assign (#398 defense).
-        let before_sessions = cli.list_sessions_with_retry(3)?;
+        let before_sessions = match cli.list_sessions_with_retry(4) {
+            Ok(s) => s,
+            Err(e) => {
+                consecutive_provision_failures += 1;
+                eprintln!(
+                    "[colabglide] Transient `colab sessions` snapshot error (attempt {}): {e}; retrying in 10s...",
+                    consecutive_provision_failures
+                );
+                if !sleep_interruptible(Duration::from_secs(10), &cancel) {
+                    break;
+                }
+                continue;
+            }
+        };
         let baseline_endpoints: BTreeSet<String> =
             before_sessions.iter().map(|s| s.endpoint.clone()).collect();
 
@@ -964,7 +1125,9 @@ pub fn run_relay(
 
         // Commit generation/epoch bump only once a runtime is genuinely allocated,
         // and arm the RAII guard immediately with authoritative endpoint ID (`m-s-...`).
-        consecutive_provision_failures = 0;
+        // Do NOT reset `consecutive_provision_failures` yet — wait until startup succeeds and
+        // the generation runs stably so persistent post-provision failures (e.g. A100 40G lottery)
+        // cannot bypass `--max-provision-retries`.
         ledger.epoch = next_epoch;
         ledger.generation = next_gen;
         ledger.active_endpoint = Some(claimed_entry.endpoint.clone());
@@ -980,8 +1143,8 @@ pub fn run_relay(
 
         // Defeat A100 40G/80G lottery via live nvidia-smi probe before paying for hours of run.
         if spec.is_gpu() && cfg.min_vram_gb > 0.0 {
-            match cli.probe_gpu_vram(&session_name)? {
-                Some((gpu_name, vram_gb)) => {
+            match cli.probe_gpu_vram(&session_name) {
+                Ok(Some((gpu_name, vram_gb))) => {
                     eprintln!("[colabglide] Verified GPU: {gpu_name} ({vram_gb:.1} GiB VRAM)");
                     // Allow 1.0 GiB hardware reporting slack (e.g. H100 81559 MiB = 79.65 GiB).
                     if vram_gb + 1.0 < cfg.min_vram_gb {
@@ -996,9 +1159,19 @@ pub fn run_relay(
                         continue;
                     }
                 }
-                None => {
+                Ok(None) => {
                     eprintln!(
                         "[colabglide] Expected GPU but nvidia-smi reported NONE; releasing VM..."
+                    );
+                    lease_guard.release_now()?;
+                    ledger = lease_guard.ledger.clone();
+                    consecutive_provision_failures += 1;
+                    scheduler.record_failure(pool_idx, Instant::now());
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[colabglide] Transient GPU VRAM probe failure on {session_name}: {e}; releasing VM and retrying..."
                     );
                     lease_guard.release_now()?;
                     ledger = lease_guard.ledger.clone();
@@ -1010,20 +1183,49 @@ pub fn run_relay(
         }
 
         // Bootstrap VM agent, upload code, and restore latest committed checkpoint (if any).
-        bootstrap_vm_agent(cli, &session_name)?;
+        // Transient remote/network failures release the VM cleanly and retry on a fresh runtime.
+        if let Err(e) = bootstrap_vm_agent(cli, &session_name) {
+            eprintln!(
+                "[colabglide] Transient VM agent bootstrap failed on {session_name}: {e}; releasing VM and retrying..."
+            );
+            lease_guard.release_now()?;
+            ledger = lease_guard.ledger.clone();
+            consecutive_provision_failures += 1;
+            scheduler.record_failure(pool_idx, Instant::now());
+            continue;
+        }
         if let Some(ref code_dir) = cfg.code_dir {
-            let (sha, n_files) = push_dir_via_ssh(
+            match push_dir_via_ssh(
                 cli,
                 &session_name,
                 code_dir,
                 &cfg.remote_workdir,
                 UploadFilterMode::Workspace,
-            )?;
-            eprintln!(
-                "[colabglide] Synced code ({n_files} files, sha256={}..) -> {}",
-                &sha[..12],
-                cfg.remote_workdir
-            );
+                &cancel,
+                DEFAULT_TRANSFER_STALL_SECS,
+            ) {
+                Ok((sha, n_files)) => {
+                    eprintln!(
+                        "[colabglide] Synced code ({n_files} files, sha256={}..) -> {}",
+                        &sha[..12],
+                        cfg.remote_workdir
+                    );
+                }
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        lease_guard.release_now()?;
+                        break;
+                    }
+                    eprintln!(
+                        "[colabglide] Transient code upload failed on {session_name}: {e}; releasing VM and retrying..."
+                    );
+                    lease_guard.release_now()?;
+                    ledger = lease_guard.ledger.clone();
+                    consecutive_provision_failures += 1;
+                    scheduler.record_failure(pool_idx, Instant::now());
+                    continue;
+                }
+            }
         }
 
         let committed = CheckpointManifest::load(&manifest_path)?;
@@ -1036,13 +1238,31 @@ pub fn run_relay(
                     snap_dir.display()
                 ));
             }
-            let (sha, n_files) = push_dir_via_ssh(
+            let (sha, n_files) = match push_dir_via_ssh(
                 cli,
                 &session_name,
                 &snap_dir,
                 &cfg.remote_ckpt,
                 UploadFilterMode::Verbatim,
-            )?;
+                &cancel,
+                DEFAULT_TRANSFER_STALL_SECS,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        lease_guard.release_now()?;
+                        break;
+                    }
+                    eprintln!(
+                        "[colabglide] Transient checkpoint restore upload failed on {session_name}: {e}; releasing VM and retrying..."
+                    );
+                    lease_guard.release_now()?;
+                    ledger = lease_guard.ledger.clone();
+                    consecutive_provision_failures += 1;
+                    scheduler.record_failure(pool_idx, Instant::now());
+                    continue;
+                }
+            };
             if n_files != m.files.len() {
                 lease_guard.release_now()?;
                 return Err(format!(
@@ -1071,14 +1291,24 @@ pub fn run_relay(
         let observed_usage = match observe_post_allocation_usage(
             &spec,
             cfg.cu_floor,
-            &[0, 3, 6],
+            &[0, 3, 6, 10, 15],
             || cli.usage_with_retry(2),
             thread::sleep,
         ) {
-            Ok(obs) => obs,
-            Err(err) => {
+            PostAllocUsageOutcome::Ready(obs) => obs,
+            PostAllocUsageOutcome::LowBalanceAbort(err) => {
                 lease_guard.release_now()?;
                 return Err(err);
+            }
+            PostAllocUsageOutcome::RetryableFailure(err) => {
+                eprintln!(
+                    "[colabglide] Post-allocation usage observation failed on {session_name}: {err}; releasing VM and retrying..."
+                );
+                lease_guard.release_now()?;
+                ledger = lease_guard.ledger.clone();
+                consecutive_provision_failures += 1;
+                scheduler.record_failure(pool_idx, Instant::now());
+                continue;
             }
         };
         if let Some(ref warn) = observed_usage.warning {
@@ -1130,7 +1360,19 @@ pub fn run_relay(
             "post_exit_ttl_secs": 300,
             "env": env_map,
         });
-        let initial_acked_fp = start_remote_job(cli, &session_name, &payload.to_string())?;
+        let initial_acked_fp = match start_remote_job(cli, &session_name, &payload.to_string()) {
+            Ok(fp) => fp,
+            Err(e) => {
+                eprintln!(
+                    "[colabglide] Transient remote job start failed on {session_name}: {e}; releasing VM and retrying..."
+                );
+                lease_guard.release_now()?;
+                ledger = lease_guard.ledger.clone();
+                consecutive_provision_failures += 1;
+                scheduler.record_failure(pool_idx, Instant::now());
+                continue;
+            }
+        };
 
         let gen_started = Instant::now();
         let drain_deadline = gen_started + Duration::from_secs(drain_budget_secs);
@@ -1140,7 +1382,7 @@ pub fn run_relay(
         );
 
         let mut seq = 0u64;
-        let follow_outcome = stream_until_done_or_preempted(&mut FollowCtx {
+        let follow_outcome = match stream_until_done_or_preempted(&mut FollowCtx {
             cli,
             session_name: &session_name,
             endpoint: &claimed_entry.endpoint,
@@ -1156,7 +1398,19 @@ pub fn run_relay(
             cancel: &cancel,
             ledger_path: &ledger_path,
             ledger: &mut lease_guard.ledger,
-        })?;
+        }) {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!(
+                    "[colabglide] Follow stream aborted with transport error on {session_name}: {e}; confirming runtime release before retry..."
+                );
+                lease_guard.release_now()?;
+                ledger = lease_guard.ledger.clone();
+                consecutive_provision_failures += 1;
+                scheduler.record_failure(pool_idx, Instant::now());
+                continue;
+            }
+        };
 
         generations_run += 1;
         let ran_secs = gen_started.elapsed().as_secs();
@@ -1164,6 +1418,7 @@ pub fn run_relay(
         match follow_outcome {
             FollowOutcome::Receipt(receipt) => {
                 // Pull final checkpoint with retries BEFORE releasing the VM.
+                // Pass `force_cancel` (NOT `cancel`) so 1st Ctrl+C graceful saves complete cleanly.
                 let final_pull_res = sync_checkpoint_with_retries(
                     cli,
                     &session_name,
@@ -1171,6 +1426,7 @@ pub fn run_relay(
                     next_epoch,
                     &mut seq,
                     &manifest_path,
+                    &force_cancel,
                 );
                 if let Ok(Some(ref path)) = final_pull_res {
                     checkpoints_committed += 1;
@@ -1179,6 +1435,7 @@ pub fn run_relay(
 
                 lease_guard.release_now()?;
                 ledger = lease_guard.ledger.clone();
+                consecutive_provision_failures = 0;
                 scheduler.record_success(pool_idx);
 
                 let verdict = classify_receipt(&receipt, cancel.load(Ordering::Acquire));
@@ -1247,24 +1504,31 @@ pub fn run_relay(
                     }
                 }
             }
-            FollowOutcome::Interrupted => {
-                let pull_res = sync_checkpoint_with_retries(
-                    cli,
-                    &session_name,
-                    cfg,
-                    next_epoch,
-                    &mut seq,
-                    &manifest_path,
-                );
-                match pull_res {
-                    Ok(Some(path)) => {
-                        checkpoints_committed += 1;
-                        latest_snapshot = Some(path);
+            FollowOutcome::Interrupted { safe_to_pull } => {
+                if safe_to_pull {
+                    let pull_res = sync_checkpoint_with_retries(
+                        cli,
+                        &session_name,
+                        cfg,
+                        next_epoch,
+                        &mut seq,
+                        &manifest_path,
+                        &force_cancel,
+                    );
+                    match pull_res {
+                        Ok(Some(path)) => {
+                            checkpoints_committed += 1;
+                            latest_snapshot = Some(path);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("[colabglide] WARNING: interrupt checkpoint pull failed: {e}")
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("[colabglide] WARNING: interrupt checkpoint pull failed: {e}")
-                    }
+                } else {
+                    eprintln!(
+                        "[colabglide] Skipping live pull on unconfirmed interrupt drain to preserve last verified snapshot."
+                    );
                 }
                 lease_guard.release_now()?;
                 ledger = lease_guard.ledger.clone();
@@ -1279,6 +1543,15 @@ pub fn run_relay(
                     outcome: "interrupted_cleanly".to_string(),
                 });
             }
+            FollowOutcome::DrainUnconfirmed => {
+                lease_guard.release_now()?;
+                ledger = lease_guard.ledger.clone();
+                ledger.phase = RelayPhase::Failed;
+                ledger.save(&ledger_path)?;
+                return Err(format!(
+                    "Scheduled handover drain on generation #{next_gen} ({session_name}) could not be confirmed across 3 retries; released runtime without pulling live in-flight weights and aborted fail-closed to protect committed checkpoint state."
+                ));
+            }
             FollowOutcome::Preempted => {
                 eprintln!(
                     "[colabglide] Runtime {} was preempted/disconnected after {ran_secs}s; confirming cleanup before continuing relay...",
@@ -1290,7 +1563,11 @@ pub fn run_relay(
                 ledger.phase = RelayPhase::Idle;
                 ledger.save(&ledger_path)?;
                 if ran_secs < 60 {
+                    consecutive_provision_failures += 1;
                     scheduler.record_failure(pool_idx, Instant::now());
+                } else {
+                    consecutive_provision_failures = 0;
+                    scheduler.record_success(pool_idx);
                 }
             }
         }
@@ -1317,26 +1594,36 @@ struct ObservedUsage {
     warning: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum PostAllocUsageOutcome {
+    Ready(ObservedUsage),
+    LowBalanceAbort(String),
+    RetryableFailure(String),
+}
+
 /// Observe live post-allocation CU balance and burn rate, decoupling burn-rate observation from
 /// `--cu-floor` fail-closed enforcement:
-/// - When `cu_floor > 0.0`, applies across ALL runtime specs (GPU and non-GPU): fails closed on
-///   query errors, non-finite/low balance (`balance_cu <= cu_floor`), or failure to observe a
-///   strictly positive finite burn rate (`rate_cu_per_hr > 0.0`).
-/// - When `cu_floor <= 0.0`, polls `wait_schedule_secs` on GPUs and on paid-balance non-GPU
-///   accounts (stopping immediately on free zero-balance non-GPU accounts `balance_cu <= 0.0`),
-///   retains the best observed `Ok(UsageInfo)`, and surfaces an explicit warning on errors or
-///   non-positive GPU burn rates.
+/// - For CU-billed runtimes (`spec.is_billed()`: any GPU or `CPU:hm`), polls `wait_schedule_secs`
+///   to observe a strictly positive finite burn rate (`rate_cu_per_hr > 0.0`). When `cu_floor > 0.0`,
+///   immediately aborts on genuine low balance (`balance_cu <= cu_floor`) and returns
+///   `RetryableFailure` (release + retry) if API errors or billing lag prevent positive rate observation.
+/// - For standard free `CPU` (`!spec.is_billed()`), accepts legitimate `0.00 CU/hr` immediately
+///   without false failures under default `--cu-floor 5.0`, while still enforcing `cu_floor` if
+///   Colab ever reports a positive burn rate on that runtime.
+/// - When `cu_floor <= 0.0`, retains the best observed `Ok(UsageInfo)` and surfaces an explicit
+///   warning on errors or non-positive GPU burn rates instead of silently dropping errors.
 fn observe_post_allocation_usage<F, S>(
     spec: &GpuSpec,
     cu_floor: f64,
     wait_schedule_secs: &[u64],
     mut fetch_usage: F,
     mut sleep_fn: S,
-) -> Result<ObservedUsage, String>
+) -> PostAllocUsageOutcome
 where
     F: FnMut() -> Result<UsageInfo, String>,
     S: FnMut(Duration),
 {
+    let billed = spec.is_billed();
     let mut best_usage: Option<UsageInfo> = None;
     let mut has_positive_rate = false;
     let mut last_err: Option<String> = None;
@@ -1348,13 +1635,16 @@ where
         }
         match fetch_usage() {
             Ok(u) => {
-                if cu_floor > 0.0 && (!u.balance_cu.is_finite() || u.balance_cu <= cu_floor) {
-                    return Err(format!(
+                let positive_rate = u.rate_cu_per_hr.is_finite() && u.rate_cu_per_hr > 0.0;
+                if cu_floor > 0.0
+                    && (billed || positive_rate)
+                    && (!u.balance_cu.is_finite() || u.balance_cu <= cu_floor)
+                {
+                    return PostAllocUsageOutcome::LowBalanceAbort(format!(
                         "Post-allocation Compute Unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); released runtime.",
                         u.balance_cu, cu_floor
                     ));
                 }
-                let positive_rate = u.rate_cu_per_hr.is_finite() && u.rate_cu_per_hr > 0.0;
                 if positive_rate || !has_positive_rate {
                     best_usage = Some(u.clone());
                 }
@@ -1362,11 +1652,8 @@ where
                     has_positive_rate = true;
                     break;
                 }
-                if !spec.is_gpu()
-                    && cu_floor <= 0.0
-                    && u.balance_cu.is_finite()
-                    && u.balance_cu <= 0.0
-                {
+                // Standard free CPU legitimately reports 0.00 CU/hr on both free and Pro accounts.
+                if !billed {
                     break;
                 }
                 last_err = Some(format!(
@@ -1382,14 +1669,14 @@ where
     }
 
     if cu_floor > 0.0 {
-        if has_positive_rate {
-            return Ok(ObservedUsage {
+        if has_positive_rate || (!billed && best_usage.is_some()) {
+            return PostAllocUsageOutcome::Ready(ObservedUsage {
                 usage: best_usage,
                 warning: None,
             });
         }
-        return Err(format!(
-            "Failed observing live post-allocation burn rate on {} for --cu-floor {:.2}; released runtime (pass --cu-floor 0 for free zero-rate runtimes): {}",
+        return PostAllocUsageOutcome::RetryableFailure(format!(
+            "Failed observing live post-allocation burn rate on {} for --cu-floor {:.2}: {}",
             spec,
             cu_floor,
             last_err.unwrap_or_else(|| "unknown error".to_string())
@@ -1402,10 +1689,10 @@ where
             spec,
             last_err.unwrap_or_else(|| "unknown error".to_string())
         ))
-    } else if spec.is_gpu() && !has_positive_rate {
+    } else if billed && !has_positive_rate {
         let detail = last_err.unwrap_or_else(|| "non-positive burn rate".to_string());
         Some(format!(
-            "Post-allocation usage on GPU {} did not report a positive burn rate ({detail}); falling back to default lease TTL.",
+            "Post-allocation usage on billed runtime {} did not report a positive burn rate ({detail}); falling back to default lease TTL.",
             spec
         ))
     } else if had_fetch_err && !has_positive_rate {
@@ -1418,7 +1705,7 @@ where
         None
     };
 
-    Ok(ObservedUsage {
+    PostAllocUsageOutcome::Ready(ObservedUsage {
         usage: best_usage,
         warning,
     })
@@ -1492,10 +1779,10 @@ mod tests {
         // 1. GPU with --cu-floor 0 still polls past stale t=0 zero rate to observe active burn rate.
         let mut calls = 0usize;
         let mut sleeps = Vec::new();
-        let obs = observe_post_allocation_usage(
+        let obs = match observe_post_allocation_usage(
             &gpu,
             0.0,
-            &[0, 3, 6],
+            &[0, 3, 6, 10, 15],
             || {
                 calls += 1;
                 Ok(UsageInfo {
@@ -1505,14 +1792,16 @@ mod tests {
                 })
             },
             |d| sleeps.push(d.as_secs()),
-        )
-        .unwrap();
+        ) {
+            PostAllocUsageOutcome::Ready(obs) => obs,
+            other => panic!("expected Ready, got {other:?}"),
+        };
         assert_eq!(obs.usage.unwrap().rate_cu_per_hr, 11.5);
         assert!(obs.warning.is_none());
         assert_eq!(sleeps, vec![3]);
 
         // 2. Paid CPU:hm with --cu-floor > 0 accepts low positive rate (0.02 CU/hr) and enforces balance.
-        let obs_cpu = observe_post_allocation_usage(
+        let obs_cpu = match observe_post_allocation_usage(
             &cpu_hm,
             5.0,
             &[0, 3, 6],
@@ -1524,11 +1813,13 @@ mod tests {
                 })
             },
             |_| {},
-        )
-        .unwrap();
+        ) {
+            PostAllocUsageOutcome::Ready(obs) => obs,
+            other => panic!("expected Ready, got {other:?}"),
+        };
         assert_eq!(obs_cpu.usage.unwrap().rate_cu_per_hr, 0.02);
 
-        let low_bal_err = observe_post_allocation_usage(
+        let low_bal = observe_post_allocation_usage(
             &cpu_hm,
             5.0,
             &[0, 3, 6],
@@ -1541,7 +1832,7 @@ mod tests {
             },
             |_| {},
         );
-        assert!(low_bal_err.is_err());
+        assert!(matches!(low_bal, PostAllocUsageOutcome::LowBalanceAbort(_)));
 
         let api_err = observe_post_allocation_usage(
             &cpu_hm,
@@ -1550,14 +1841,17 @@ mod tests {
             || Err("HTTP 503".to_string()),
             |_| {},
         );
-        assert!(api_err.is_err());
+        assert!(matches!(
+            api_err,
+            PostAllocUsageOutcome::RetryableFailure(_)
+        ));
 
-        // 3. Free zero-balance CPU with --cu-floor 0 stops immediately without extra sleeps or warning.
+        // 3. Free standard CPU works out-of-the-box EVEN under default --cu-floor 5.0 (0 sleeps).
         let mut free_sleeps = 0usize;
-        let obs_free = observe_post_allocation_usage(
+        let obs_free_default = match observe_post_allocation_usage(
             &cpu,
-            0.0,
-            &[0, 3, 6],
+            5.0,
+            &[0, 3, 6, 10, 15],
             || {
                 Ok(UsageInfo {
                     balance_cu: 0.0,
@@ -1566,25 +1860,52 @@ mod tests {
                 })
             },
             |_| free_sleeps += 1,
-        )
-        .unwrap();
+        ) {
+            PostAllocUsageOutcome::Ready(obs) => obs,
+            other => panic!("expected Ready for free standard CPU, got {other:?}"),
+        };
         assert_eq!(free_sleeps, 0);
-        assert!(obs_free.warning.is_none());
+        assert!(obs_free_default.warning.is_none());
 
         // 4. GPU with --cu-floor 0 emits explicit warning instead of silently dropping errors.
-        let obs_warn = observe_post_allocation_usage(
+        let obs_warn = match observe_post_allocation_usage(
             &gpu,
             0.0,
             &[0, 3, 6],
             || Err("network timeout".to_string()),
             |_| {},
-        )
-        .unwrap();
+        ) {
+            PostAllocUsageOutcome::Ready(obs) => obs,
+            other => panic!("expected Ready with warning, got {other:?}"),
+        };
         assert!(obs_warn.usage.is_none());
         assert!(obs_warn
             .warning
             .as_deref()
             .unwrap_or("")
             .contains("network timeout"));
+
+        // 5. Billed CPU:hm with --cu-floor 0 also warns if burn rate stayed non-positive.
+        let obs_cpu_hm_warn = match observe_post_allocation_usage(
+            &cpu_hm,
+            0.0,
+            &[0, 3],
+            || {
+                Ok(UsageInfo {
+                    balance_cu: 100.0,
+                    rate_cu_per_hr: 0.0,
+                    active_assignments: 1,
+                })
+            },
+            |_| {},
+        ) {
+            PostAllocUsageOutcome::Ready(obs) => obs,
+            other => panic!("expected Ready with warning for billed CPU:hm, got {other:?}"),
+        };
+        assert!(obs_cpu_hm_warn
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("billed runtime CPU:hm"));
     }
 }

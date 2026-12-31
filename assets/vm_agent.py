@@ -10,6 +10,7 @@ Uploaded to /tmp/cg_agent.py inside a Google Colab runtime to handle:
 
 import glob
 import hashlib
+import io
 import json
 import os
 import signal
@@ -31,6 +32,8 @@ TBE = SD / "tbe_addr.txt"
 DRAIN = SD / "drain"
 DONE = SD / "done"
 OFF = SD / "follow.offset"
+HASH_CACHE = SD / "hash_cache.json"
+DELTA_MANIFEST_ENTRY = ".colabglide_delta_manifest.json"
 SKIP_PREFIXES = (".tmp", ".staging")
 SKIP_SUFFIXES = (".tmp", ".part", ".partial")
 
@@ -222,7 +225,7 @@ def cmd_start(payload_path: str) -> None:
     tbe = find_tbe()
     if tbe:
         write_atomic(TBE, tbe)
-    for stale in (REC, DRAIN, DONE, PID, OFF, PULL_ACTIVE):
+    for stale in (REC, DRAIN, DONE, PID, OFF, PULL_ACTIVE, HASH_CACHE):
         stale.unlink(missing_ok=True)
     LOG.write_bytes(b"")
     write_atomic(BEAT, "host-0")
@@ -292,13 +295,30 @@ def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str, ac
         time.sleep(min(2.0, max(0.3, poll_s)))
 
 
-def _signal_pid(pid: int, sig: int) -> None:
-    for kill_fn in (os.killpg, os.kill):
+def _signal_pid(pid: int, sig: int) -> bool:
+    for kill_fn in (getattr(os, "killpg", None), os.kill):
+        if kill_fn is None:
+            continue
         try:
             kill_fn(pid, sig)
-            return
+            return True
+        except ProcessLookupError:
+            return True
         except OSError:
             continue
+    return False
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def cmd_drain(grace: float) -> None:
@@ -308,57 +328,131 @@ def cmd_drain(grace: float) -> None:
     deadline = time.monotonic() + max(1.0, grace)
     while time.monotonic() < deadline:
         if REC.is_file():
+            print(f"CG_DRAINED_RECEIPT={read_text(REC)}", flush=True)
             print("CG_DRAINED_CLEAN", flush=True)
             return
         pid_txt = read_text(PID)
         pid = int(pid_txt) if pid_txt.isdigit() else None
         if pid is not None and pid != signaled_pid:
-            _signal_pid(pid, signal.SIGTERM)
-            signaled_pid = pid
+            if _signal_pid(pid, signal.SIGTERM):
+                signaled_pid = pid
         time.sleep(0.5)
+    if REC.is_file():
+        print(f"CG_DRAINED_RECEIPT={read_text(REC)}", flush=True)
+        print("CG_DRAINED_CLEAN", flush=True)
+        return
     pid_txt = read_text(PID)
     final_pid = int(pid_txt) if pid_txt.isdigit() else signaled_pid
-    if final_pid is not None:
-        _signal_pid(final_pid, signal.SIGKILL)
-    print("CG_DRAINED_FORCED", flush=True)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if final_pid is None or not _signal_pid(final_pid, sigkill):
+        sys.exit("drain failed to deliver SIGKILL to remote training PID")
+    confirm_end = time.monotonic() + 5.0
+    while time.monotonic() < confirm_end:
+        if REC.is_file():
+            print(f"CG_DRAINED_RECEIPT={read_text(REC)}", flush=True)
+            print("CG_DRAINED_FORCED", flush=True)
+            return
+        if not _pid_exists(final_pid):
+            print("CG_DRAINED_FORCED", flush=True)
+            return
+        time.sleep(0.25)
+    if REC.is_file():
+        print(f"CG_DRAINED_RECEIPT={read_text(REC)}", flush=True)
+        print("CG_DRAINED_FORCED", flush=True)
+        return
+    if not _pid_exists(final_pid):
+        print("CG_DRAINED_FORCED", flush=True)
+        return
+    sys.exit(f"drain failed to confirm termination of PID {final_pid} after SIGKILL")
+
+
+class _HeartbeatReadWrapper:
+    """Wraps an open archive file so getmembers() and multi-GB extractall() keep host watchdog alive."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._last_pulse = time.monotonic()
+
+    def _maybe_pulse(self) -> None:
+        now = time.monotonic()
+        if now - self._last_pulse >= 2.0:
+            self._last_pulse = now
+            try:
+                sys.stderr.buffer.write(b"[cg_unpack]\n")
+                sys.stderr.buffer.flush()
+            except OSError:
+                pass
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._inner.read(size)
+        if data:
+            self._maybe_pulse()
+        return data
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._inner.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._inner.tell()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return self._inner.seekable()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 def cmd_push(dst_dir: str) -> None:
     dst = Path(dst_dir)
     dst.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir="/tmp", prefix="cg_push_", suffix=".tgz")
+    tmp_dir = "/tmp" if Path("/tmp").is_dir() else None
+    fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix="cg_push_", suffix=".tgz")
     try:
+        # Single-pass streaming SHA-256 using a 76-byte sliding tail buffer (zero full-disk re-read).
+        h = hashlib.sha256()
+        tail = bytearray()
         with os.fdopen(fd, "wb") as out:
             while buf := sys.stdin.buffer.read(65536):
-                out.write(buf)
-        sz = os.path.getsize(tmp)
-        if sz < 76:
+                tail.extend(buf)
+                if len(tail) > 76:
+                    emit = bytes(tail[:-76])
+                    out.write(emit)
+                    h.update(emit)
+                    del tail[:-76]
+        if len(tail) < 76:
             sys.exit("Incomplete upload stream (missing SHA-256 trailer)")
-        with open(tmp, "r+b") as fh:
-            fh.seek(sz - 76)
-            trailer = fh.read(76).decode("ascii", "ignore")
-            if not (trailer.startswith("\nCG_SHA256=") and trailer.endswith("\n")):
-                sys.exit("Malformed SHA-256 commit trailer")
-            expected = trailer.strip().split("=", 1)[1]
-            if len(expected) != 64:
-                sys.exit("Invalid SHA-256 length in trailer")
-            fh.truncate(sz - 76)
-        h = hashlib.sha256()
-        with open(tmp, "rb") as fh:
-            while buf := fh.read(65536):
-                h.update(buf)
+        trailer = bytes(tail).decode("ascii", "ignore")
+        if not (trailer.startswith("\nCG_SHA256=") and trailer.endswith("\n")):
+            sys.exit("Malformed SHA-256 commit trailer")
+        expected = trailer.strip().split("=", 1)[1]
+        if len(expected) != 64:
+            sys.exit("Invalid SHA-256 length in trailer")
         got = h.hexdigest()
         if got != expected:
             sys.exit(f"SHA-256 mismatch before unpack: expected={expected} got={got}")
         root = dst.resolve()
-        with tarfile.open(tmp, "r:gz") as tf:
-            for member in tf.getmembers():
-                if not (member.isfile() or member.isdir()):
-                    sys.exit(f"Refusing non-regular tar entry: {member.name}")
-                target = (root / member.name).resolve()
-                if target != root and root not in target.parents:
-                    sys.exit(f"Refusing path traversal entry: {member.name}")
-            tf.extractall(path=root)
+        with open(tmp, "rb") as raw_fh, _HeartbeatReadWrapper(raw_fh) as wrapped_fh:
+            with tarfile.open(fileobj=wrapped_fh, mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    if not (member.isfile() or member.isdir()):
+                        sys.exit(f"Refusing non-regular tar entry: {member.name}")
+                    target = (root / member.name).resolve()
+                    if target != root and root not in target.parents:
+                        sys.exit(f"Refusing path traversal entry: {member.name}")
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(path=root, filter="data")
+                else:
+                    tf.extractall(path=root)
         print(f"CG_PUSH_SHA256={got}", flush=True)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -384,21 +478,119 @@ class _PullPulseStream:
     def flush(self) -> None:
         self._inner.flush()
 
+    def close(self) -> None:
+        self.flush()
 
-def cmd_pull(src_dir: str) -> None:
+
+def _load_hash_cache() -> dict[str, list[str]]:
+    if not HASH_CACHE.is_file():
+        return {}
+    try:
+        raw = json.loads(HASH_CACHE.read_text("utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _file_sha256_cached(
+    full: Path, rel: str, cache: dict[str, list[str]], pulse_fn=None
+) -> str:
+    st = full.stat()
+    sig = f"{st.st_size}|{st.st_mtime_ns}"
+    cached = cache.get(rel)
+    if isinstance(cached, list) and len(cached) == 2 and cached[0] == sig and isinstance(cached[1], str):
+        return cached[1]
+    h = hashlib.sha256()
+    with open(full, "rb") as fh:
+        while chunk := fh.read(1048576):
+            h.update(chunk)
+            if pulse_fn is not None:
+                pulse_fn()
+    digest = h.hexdigest()
+    cache[rel] = [sig, digest]
+    return digest
+
+
+def cmd_pull(src_dir: str, delta_mode: bool = False) -> None:
     src = Path(src_dir)
     if not src.exists():
         sys.exit(f"Not found: {src}")
+    known: dict[str, str] = {}
+    if delta_mode:
+        raw_stdin = sys.stdin.buffer.read().decode("utf-8", "ignore").strip()
+        if raw_stdin:
+            parsed = json.loads(raw_stdin)
+            if isinstance(parsed, dict) and isinstance(parsed.get("known"), dict):
+                known = {str(k): str(v) for k, v in parsed["known"].items()}
     pulse = _PullPulseStream(sys.stdout.buffer)
     write_atomic(PULL_ACTIVE, f"0:{time.monotonic():.3f}")
     try:
-        with tarfile.open(fileobj=pulse, mode="w|gz", compresslevel=1) as tf:
-            if src.is_file():
-                tf.add(src, arcname=src.name, recursive=False)
-            else:
-                for full, rel in iter_finalized(src):
+        if delta_mode:
+            cache = _load_hash_cache()
+            hash_pulse_state = [time.monotonic(), 0]
+
+            def hash_pulse() -> None:
+                now = time.monotonic()
+                if now - hash_pulse_state[0] >= 2.0:
+                    hash_pulse_state[0] = now
+                    hash_pulse_state[1] += 1
+                    write_atomic(PULL_ACTIVE, f"h{hash_pulse_state[1]}:{now:.3f}")
+                    try:
+                        sys.stderr.buffer.write(b"[cg_hash]\n")
+                        sys.stderr.buffer.flush()
+                    except OSError:
+                        pass
+
+            present: list[str] = []
+            unchanged: dict[str, str] = {}
+            to_send: list[tuple[Path, str]] = []
+            items = (
+                [(src, src.name)]
+                if src.is_file()
+                else list(iter_finalized(src))
+            )
+            for full, rel in items:
+                if rel == DELTA_MANIFEST_ENTRY:
+                    continue
+                try:
+                    digest = _file_sha256_cached(full, rel, cache, pulse_fn=hash_pulse)
+                except OSError:
+                    continue
+                present.append(rel)
+                if known.get(rel) == digest:
+                    unchanged[rel] = digest
+                else:
+                    to_send.append((full, rel))
+            # Persist hash cache BEFORE tar streaming so any transfer retry starts warm.
+            try:
+                write_atomic(HASH_CACHE, json.dumps(cache, separators=(",", ":")))
+            except OSError:
+                pass
+            manifest_bytes = json.dumps(
+                {
+                    "schema": "colabglide.delta.v1",
+                    "present": present,
+                    "unchanged": unchanged,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            with tarfile.open(fileobj=pulse, mode="w|gz", compresslevel=1) as tf:
+                for full, rel in to_send:
                     tf.add(full, arcname=rel, recursive=False)
-        pulse.flush()
+                ti = tarfile.TarInfo(DELTA_MANIFEST_ENTRY)
+                ti.size = len(manifest_bytes)
+                ti.mtime = int(time.time())
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(manifest_bytes))
+            pulse.flush()
+        else:
+            with tarfile.open(fileobj=pulse, mode="w|gz", compresslevel=1) as tf:
+                if src.is_file():
+                    tf.add(src, arcname=src.name, recursive=False)
+                else:
+                    for full, rel in iter_finalized(src):
+                        tf.add(full, arcname=rel, recursive=False)
+            pulse.flush()
     finally:
         PULL_ACTIVE.unlink(missing_ok=True)
 
@@ -425,6 +617,6 @@ if __name__ == "__main__":
     elif op == "push":
         cmd_push(args[0])
     elif op == "pull":
-        cmd_pull(args[0])
+        cmd_pull(args[0], delta_mode="--delta" in args[1:])
     else:
         sys.exit(f"Unknown op: {op}")
