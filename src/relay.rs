@@ -1,11 +1,12 @@
 use crate::cli_client::{
     kill_child_tree, ColabCliConfig, GpuSpec, ProvisionOutcome, ReconcileResult, SessionEntry,
+    UsageInfo,
 };
 use crate::state::{
     compute_drain_budget_secs, compute_lease_ttl_secs, now_unix_secs, prune_old_snapshots,
     shared_account_lock_dir, AccountLockGuard, CheckpointManifest, RelayLedger, RelayPhase,
 };
-use crate::transfer::{pull_dir_via_ssh, push_dir_via_ssh};
+use crate::transfer::{pull_dir_via_ssh, push_dir_via_ssh, UploadFilterMode};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -777,7 +778,6 @@ pub fn run_relay(
     let mut generations_run = 0u64;
     let mut consecutive_provision_failures = 0u32;
     let prefix = sanitize_session_prefix(&cfg.job_id);
-    let any_gpu = cfg.gpus.iter().any(|g| g.is_gpu());
 
     while generations_run < cfg.max_generations {
         if cancel.load(Ordering::Acquire) {
@@ -799,17 +799,17 @@ pub fn run_relay(
             ));
         }
 
-        // Query live CU balance before provisioning. Fail closed when GPU + cu_floor > 0.
-        if any_gpu && cfg.cu_floor > 0.0 {
+        // Query live CU balance before provisioning whenever --cu-floor > 0 (all runtime specs).
+        if cfg.cu_floor > 0.0 {
             let u = cli.usage_with_retry(3).map_err(|e| {
                 format!(
-                    "Failed verifying Compute Unit balance before GPU allocation (--cu-floor {:.2}): {e}",
+                    "Failed verifying Compute Unit balance before runtime allocation (--cu-floor {:.2}): {e}",
                     cfg.cu_floor
                 )
             })?;
-            if u.balance_cu <= cfg.cu_floor {
+            if !u.balance_cu.is_finite() || u.balance_cu <= cfg.cu_floor {
                 return Err(format!(
-                    "Compute unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); refusing to provision GPU.",
+                    "Compute unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); refusing to provision runtime.",
                     u.balance_cu, cfg.cu_floor
                 ));
             }
@@ -1012,8 +1012,13 @@ pub fn run_relay(
         // Bootstrap VM agent, upload code, and restore latest committed checkpoint (if any).
         bootstrap_vm_agent(cli, &session_name)?;
         if let Some(ref code_dir) = cfg.code_dir {
-            let (sha, n_files) =
-                push_dir_via_ssh(cli, &session_name, code_dir, &cfg.remote_workdir)?;
+            let (sha, n_files) = push_dir_via_ssh(
+                cli,
+                &session_name,
+                code_dir,
+                &cfg.remote_workdir,
+                UploadFilterMode::Workspace,
+            )?;
             eprintln!(
                 "[colabglide] Synced code ({n_files} files, sha256={}..) -> {}",
                 &sha[..12],
@@ -1025,12 +1030,30 @@ pub fn run_relay(
         let resuming = if let Some(ref m) = committed {
             let snap_dir = cfg.state_dir.join("snapshots").join(&m.snapshot_rel_dir);
             if !snap_dir.is_dir() {
+                lease_guard.release_now()?;
                 return Err(format!(
                     "Committed checkpoint directory missing on disk: {}",
                     snap_dir.display()
                 ));
             }
-            let (sha, n_files) = push_dir_via_ssh(cli, &session_name, &snap_dir, &cfg.remote_ckpt)?;
+            let (sha, n_files) = push_dir_via_ssh(
+                cli,
+                &session_name,
+                &snap_dir,
+                &cfg.remote_ckpt,
+                UploadFilterMode::Verbatim,
+            )?;
+            if n_files != m.files.len() {
+                lease_guard.release_now()?;
+                return Err(format!(
+                    "Checkpoint restore cardinality mismatch for epoch={} seq={}: pushed {} files from {} but manifest committed {} files; released runtime.",
+                    m.epoch,
+                    m.seq,
+                    n_files,
+                    snap_dir.display(),
+                    m.files.len()
+                ));
+            }
             eprintln!(
                 "[colabglide] Restored checkpoint epoch={} seq={} ({n_files} files, sha256={}..) -> {}",
                 m.epoch,
@@ -1044,52 +1067,29 @@ pub fn run_relay(
         };
 
         // Re-read live post-allocation CU balance & burn rate AFTER VM allocation so TTL and
-        // `--cu-floor` drain budget use the true active GPU rate (never stale pre-allocation 0.0).
-        let usage_live = if spec.is_gpu() && cfg.cu_floor > 0.0 {
-            let mut observed = None;
-            let mut last_err: Option<String> = None;
-            for wait_s in [0u64, 3, 6] {
-                if wait_s > 0 {
-                    thread::sleep(Duration::from_secs(wait_s));
-                }
-                match cli.usage_with_retry(2) {
-                    Ok(u) => {
-                        if u.balance_cu <= cfg.cu_floor {
-                            lease_guard.release_now()?;
-                            return Err(format!(
-                                "Post-allocation Compute Unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); released runtime.",
-                                u.balance_cu, cfg.cu_floor
-                            ));
-                        }
-                        if u.rate_cu_per_hr > 0.05 {
-                            observed = Some(u);
-                            break;
-                        }
-                        last_err = Some(format!(
-                            "post-allocation usage reported non-positive burn rate ({:.2} CU/hr) on GPU",
-                            u.rate_cu_per_hr
-                        ));
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                    }
-                }
+        // `--cu-floor` drain budget use the true active runtime burn rate (never stale pre-allocation 0.0).
+        let observed_usage = match observe_post_allocation_usage(
+            &spec,
+            cfg.cu_floor,
+            &[0, 3, 6],
+            || cli.usage_with_retry(2),
+            thread::sleep,
+        ) {
+            Ok(obs) => obs,
+            Err(err) => {
+                lease_guard.release_now()?;
+                return Err(err);
             }
-            match observed {
-                Some(u) => Some(u),
-                None => {
-                    lease_guard.release_now()?;
-                    return Err(format!(
-                        "Failed observing live post-allocation GPU burn rate for --cu-floor {:.2}; released runtime: {}",
-                        cfg.cu_floor,
-                        last_err.unwrap_or_else(|| "unknown error".to_string())
-                    ));
-                }
-            }
-        } else {
-            cli.usage_with_retry(2).ok()
         };
-        let live_rate = usage_live.as_ref().map(|u| u.rate_cu_per_hr).unwrap_or(0.0);
+        if let Some(ref warn) = observed_usage.warning {
+            eprintln!("[colabglide] WARNING: {warn}");
+        }
+        let usage_live = observed_usage.usage;
+        let live_rate = usage_live
+            .as_ref()
+            .map(|u| u.rate_cu_per_hr)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(0.0);
         let lease_ttl_secs = compute_lease_ttl_secs(cfg.max_waste_cu, live_rate, 15.0, 480);
         let drain_budget_secs = compute_drain_budget_secs(
             cfg.max_hours_per_gen,
@@ -1311,6 +1311,119 @@ pub fn run_relay(
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ObservedUsage {
+    usage: Option<UsageInfo>,
+    warning: Option<String>,
+}
+
+/// Observe live post-allocation CU balance and burn rate, decoupling burn-rate observation from
+/// `--cu-floor` fail-closed enforcement:
+/// - When `cu_floor > 0.0`, applies across ALL runtime specs (GPU and non-GPU): fails closed on
+///   query errors, non-finite/low balance (`balance_cu <= cu_floor`), or failure to observe a
+///   strictly positive finite burn rate (`rate_cu_per_hr > 0.0`).
+/// - When `cu_floor <= 0.0`, polls `wait_schedule_secs` on GPUs and on paid-balance non-GPU
+///   accounts (stopping immediately on free zero-balance non-GPU accounts `balance_cu <= 0.0`),
+///   retains the best observed `Ok(UsageInfo)`, and surfaces an explicit warning on errors or
+///   non-positive GPU burn rates.
+fn observe_post_allocation_usage<F, S>(
+    spec: &GpuSpec,
+    cu_floor: f64,
+    wait_schedule_secs: &[u64],
+    mut fetch_usage: F,
+    mut sleep_fn: S,
+) -> Result<ObservedUsage, String>
+where
+    F: FnMut() -> Result<UsageInfo, String>,
+    S: FnMut(Duration),
+{
+    let mut best_usage: Option<UsageInfo> = None;
+    let mut has_positive_rate = false;
+    let mut last_err: Option<String> = None;
+    let mut had_fetch_err = false;
+
+    for &wait_s in wait_schedule_secs {
+        if wait_s > 0 {
+            sleep_fn(Duration::from_secs(wait_s));
+        }
+        match fetch_usage() {
+            Ok(u) => {
+                if cu_floor > 0.0 && (!u.balance_cu.is_finite() || u.balance_cu <= cu_floor) {
+                    return Err(format!(
+                        "Post-allocation Compute Unit balance ({:.2} CU) is at or below --cu-floor ({:.2} CU); released runtime.",
+                        u.balance_cu, cu_floor
+                    ));
+                }
+                let positive_rate = u.rate_cu_per_hr.is_finite() && u.rate_cu_per_hr > 0.0;
+                if positive_rate || !has_positive_rate {
+                    best_usage = Some(u.clone());
+                }
+                if positive_rate {
+                    has_positive_rate = true;
+                    break;
+                }
+                if !spec.is_gpu()
+                    && cu_floor <= 0.0
+                    && u.balance_cu.is_finite()
+                    && u.balance_cu <= 0.0
+                {
+                    break;
+                }
+                last_err = Some(format!(
+                    "post-allocation usage reported non-positive burn rate ({:.4} CU/hr) on {}",
+                    u.rate_cu_per_hr, spec
+                ));
+            }
+            Err(e) => {
+                had_fetch_err = true;
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if cu_floor > 0.0 {
+        if has_positive_rate {
+            return Ok(ObservedUsage {
+                usage: best_usage,
+                warning: None,
+            });
+        }
+        return Err(format!(
+            "Failed observing live post-allocation burn rate on {} for --cu-floor {:.2}; released runtime (pass --cu-floor 0 for free zero-rate runtimes): {}",
+            spec,
+            cu_floor,
+            last_err.unwrap_or_else(|| "unknown error".to_string())
+        ));
+    }
+
+    let warning = if best_usage.is_none() {
+        Some(format!(
+            "Failed observing post-allocation usage on {}: {}; falling back to default lease TTL.",
+            spec,
+            last_err.unwrap_or_else(|| "unknown error".to_string())
+        ))
+    } else if spec.is_gpu() && !has_positive_rate {
+        let detail = last_err.unwrap_or_else(|| "non-positive burn rate".to_string());
+        Some(format!(
+            "Post-allocation usage on GPU {} did not report a positive burn rate ({detail}); falling back to default lease TTL.",
+            spec
+        ))
+    } else if had_fetch_err && !has_positive_rate {
+        Some(format!(
+            "Transient post-allocation usage error on {} ({}); proceeding with best observed usage.",
+            spec,
+            last_err.unwrap_or_else(|| "unknown error".to_string())
+        ))
+    } else {
+        None
+    };
+
+    Ok(ObservedUsage {
+        usage: best_usage,
+        warning,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1368,5 +1481,110 @@ mod tests {
         assert_eq!(sched.pick(now).unwrap(), 1);
         let _ = sched.record_failure(1, now);
         assert!(sched.pick(now).is_err());
+    }
+
+    #[test]
+    fn post_allocation_usage_enforces_cu_floor_and_gpu_polling_independently() {
+        let gpu = GpuSpec::parse("H100").unwrap();
+        let cpu_hm = GpuSpec::parse("CPU:hm").unwrap();
+        let cpu = GpuSpec::parse("CPU").unwrap();
+
+        // 1. GPU with --cu-floor 0 still polls past stale t=0 zero rate to observe active burn rate.
+        let mut calls = 0usize;
+        let mut sleeps = Vec::new();
+        let obs = observe_post_allocation_usage(
+            &gpu,
+            0.0,
+            &[0, 3, 6],
+            || {
+                calls += 1;
+                Ok(UsageInfo {
+                    balance_cu: 100.0,
+                    rate_cu_per_hr: if calls == 1 { 0.0 } else { 11.5 },
+                    active_assignments: 1,
+                })
+            },
+            |d| sleeps.push(d.as_secs()),
+        )
+        .unwrap();
+        assert_eq!(obs.usage.unwrap().rate_cu_per_hr, 11.5);
+        assert!(obs.warning.is_none());
+        assert_eq!(sleeps, vec![3]);
+
+        // 2. Paid CPU:hm with --cu-floor > 0 accepts low positive rate (0.02 CU/hr) and enforces balance.
+        let obs_cpu = observe_post_allocation_usage(
+            &cpu_hm,
+            5.0,
+            &[0, 3, 6],
+            || {
+                Ok(UsageInfo {
+                    balance_cu: 50.0,
+                    rate_cu_per_hr: 0.02,
+                    active_assignments: 1,
+                })
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(obs_cpu.usage.unwrap().rate_cu_per_hr, 0.02);
+
+        let low_bal_err = observe_post_allocation_usage(
+            &cpu_hm,
+            5.0,
+            &[0, 3, 6],
+            || {
+                Ok(UsageInfo {
+                    balance_cu: 4.5,
+                    rate_cu_per_hr: 0.07,
+                    active_assignments: 1,
+                })
+            },
+            |_| {},
+        );
+        assert!(low_bal_err.is_err());
+
+        let api_err = observe_post_allocation_usage(
+            &cpu_hm,
+            5.0,
+            &[0, 3, 6],
+            || Err("HTTP 503".to_string()),
+            |_| {},
+        );
+        assert!(api_err.is_err());
+
+        // 3. Free zero-balance CPU with --cu-floor 0 stops immediately without extra sleeps or warning.
+        let mut free_sleeps = 0usize;
+        let obs_free = observe_post_allocation_usage(
+            &cpu,
+            0.0,
+            &[0, 3, 6],
+            || {
+                Ok(UsageInfo {
+                    balance_cu: 0.0,
+                    rate_cu_per_hr: 0.0,
+                    active_assignments: 1,
+                })
+            },
+            |_| free_sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(free_sleeps, 0);
+        assert!(obs_free.warning.is_none());
+
+        // 4. GPU with --cu-floor 0 emits explicit warning instead of silently dropping errors.
+        let obs_warn = observe_post_allocation_usage(
+            &gpu,
+            0.0,
+            &[0, 3, 6],
+            || Err("network timeout".to_string()),
+            |_| {},
+        )
+        .unwrap();
+        assert!(obs_warn.usage.is_none());
+        assert!(obs_warn
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("network timeout"));
     }
 }
