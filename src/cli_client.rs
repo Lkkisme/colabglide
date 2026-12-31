@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as UnixCommandExt;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
@@ -69,6 +72,12 @@ impl GpuSpec {
 
     pub fn is_gpu(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    /// Returns `true` for Compute-Unit-billed runtimes (any GPU or high-RAM `CPU:hm`),
+    /// and `false` for standard `CPU` runtimes which legitimately report `0.00 CU/hr`.
+    pub fn is_billed(&self) -> bool {
+        self.gpu.is_some() || self.high_mem
     }
 }
 
@@ -147,6 +156,12 @@ impl ColabCliConfig {
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        #[cfg(unix)]
+        {
+            // Put each child CLI in its own process group so interactive Ctrl+C SIGINT never
+            // kills in-flight drain/pull SSH transfers and `kill -9 -<pid>` cleans the full tree.
+            cmd.process_group(0);
         }
         // CRITICAL (#398): client.py loops `range(retries + 1)`.
         // Setting `0` guarantees true single-shot allocation with zero hidden duplicate POSTs.
@@ -298,27 +313,13 @@ impl ColabCliConfig {
 
     /// Stop and double-verify disappearance from `colab sessions` (refuses silent orphan leaks).
     pub fn stop_and_confirm(&self, name_or_endpoint: &str) -> Result<(), String> {
-        let _ = self.stop_target(name_or_endpoint);
-        for wait_s in [1u64, 3, 6] {
-            let sessions = self.list_sessions()?;
-            let still_alive = sessions
-                .iter()
-                .any(|s| s.name == name_or_endpoint || s.endpoint == name_or_endpoint);
-            if !still_alive {
-                return Ok(());
-            }
-            // Retry stop using raw endpoint ID if name failed to match
-            if let Some(found) = sessions
-                .iter()
-                .find(|s| s.name == name_or_endpoint || s.endpoint == name_or_endpoint)
-            {
-                let _ = self.stop_target(&found.endpoint);
-            }
-            thread::sleep(Duration::from_secs(wait_s));
-        }
-        Err(format!(
-            "OrphanSuspected: target '{name_or_endpoint}' still present in `colab sessions` after stop retries"
-        ))
+        stop_and_confirm_with(
+            name_or_endpoint,
+            &[1, 3, 6],
+            |target| self.stop_target(target).map(|_| ()),
+            || self.list_sessions(),
+            thread::sleep,
+        )
     }
 
     /// Execute a local Python file inside the session's Jupyter kernel (`colab exec -s <name> -f <file>`).
@@ -365,23 +366,8 @@ impl ColabCliConfig {
         beat_token: &str,
         acked_fp: &str,
     ) -> Result<(Child, tempfile::NamedTempFile), String> {
-        let launcher = format!(
-            concat!(
-                "import subprocess, sys\n",
-                "p = subprocess.Popen([sys.executable, '-u', '/tmp/cg_agent.py', 'follow', {ckpt:?}, {poll:?}, {max_s:?}, {beat:?}, {fp:?}], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n",
-                "for raw in iter(p.stdout.readline, b''):\n",
-                "    sys.stdout.write(raw.decode('utf-8', 'replace'))\n",
-                "    sys.stdout.flush()\n",
-                "rc = p.wait()\n",
-                "if rc != 0:\n",
-                "    raise RuntimeError(f'cg_agent follow exited {{rc}}')\n"
-            ),
-            ckpt = remote_ckpt,
-            poll = format!("{poll_secs:.2}"),
-            max_s = max_secs.to_string(),
-            beat = beat_token,
-            fp = acked_fp
-        );
+        let launcher =
+            format_follow_launcher(remote_ckpt, poll_secs, max_secs, beat_token, acked_fp)?;
         let mut tmp = tempfile::Builder::new()
             .prefix("cg_follow_")
             .suffix(".py")
@@ -553,12 +539,86 @@ fn combine_out(out: &str, err: &str) -> String {
     }
 }
 
-/// Terminate a spawned CLI process AND any Windows grandchild processes (`colab.exe` -> `python.exe`)
-/// so inherited pipe handles cannot leak threads on forced timeout/kill.
-pub fn kill_child_tree(child: &mut Child) {
+/// Build a Python launcher script for `colab exec` using strict JSON string encoding so
+/// non-ASCII / Unicode checkpoint paths never produce invalid Rust Debug `\u{...}` escapes.
+pub fn format_follow_launcher(
+    remote_ckpt: &str,
+    poll_secs: f64,
+    max_secs: u64,
+    beat_token: &str,
+    acked_fp: &str,
+) -> Result<String, String> {
+    let args_json = serde_json::to_string(&[
+        remote_ckpt.to_string(),
+        format!("{poll_secs:.2}"),
+        max_secs.to_string(),
+        beat_token.to_string(),
+        acked_fp.to_string(),
+    ])
+    .map_err(|e| format!("Failed serializing follow slice args: {e}"))?;
+    Ok(format!(
+        concat!(
+            "import json, subprocess, sys\n",
+            "args = json.loads({args_lit})\n",
+            "p = subprocess.Popen([sys.executable, '-u', '/tmp/cg_agent.py', 'follow', *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n",
+            "for raw in iter(p.stdout.readline, b''):\n",
+            "    sys.stdout.write(raw.decode('utf-8', 'replace'))\n",
+            "    sys.stdout.flush()\n",
+            "rc = p.wait()\n",
+            "if rc != 0:\n",
+            "    raise RuntimeError(f'cg_agent follow exited {{rc}}')\n"
+        ),
+        args_lit = serde_json::to_string(&args_json)
+            .map_err(|e| format!("Failed quoting follow args JSON: {e}"))?,
+    ))
+}
+
+fn stop_and_confirm_with<FS, FL, FT>(
+    name_or_endpoint: &str,
+    wait_schedule_secs: &[u64],
+    mut stop_fn: FS,
+    mut list_fn: FL,
+    mut sleep_fn: FT,
+) -> Result<(), String>
+where
+    FS: FnMut(&str) -> Result<(), String>,
+    FL: FnMut() -> Result<Vec<SessionEntry>, String>,
+    FT: FnMut(Duration),
+{
+    let _ = stop_fn(name_or_endpoint);
+    for &wait_s in wait_schedule_secs {
+        let sessions = list_fn()?;
+        let found = sessions
+            .iter()
+            .find(|s| s.name == name_or_endpoint || s.endpoint == name_or_endpoint);
+        let Some(entry) = found else {
+            return Ok(());
+        };
+        let _ = stop_fn(&entry.endpoint);
+        sleep_fn(Duration::from_secs(wait_s));
+    }
+    // Always re-check AFTER the final sleep so a runtime that disappeared during the last
+    // wait window is confirmed gone rather than falsely flagged as OrphanSuspected.
+    let final_sessions = list_fn()?;
+    if !final_sessions
+        .iter()
+        .any(|s| s.name == name_or_endpoint || s.endpoint == name_or_endpoint)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "OrphanSuspected: target '{name_or_endpoint}' still present in `colab sessions` after stop retries"
+    ))
+}
+
+/// Best-effort cross-platform process-tree termination by PID (`#![forbid(unsafe_code)]`).
+/// Guards against `pid == 0` so Unix never signals `-0` (the caller's own process group).
+pub fn kill_pid_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     #[cfg(windows)]
     {
-        let pid = child.id();
         let mut tk = Command::new("taskkill");
         tk.creation_flags(CREATE_NO_WINDOW_FLAG);
         let _ = tk
@@ -568,6 +628,33 @@ pub fn kill_child_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(unix)]
+    {
+        let neg_pgid = format!("-{pid}");
+        // Try util-linux/GNU `-- -<pid>` first, then macOS/BSD `-<pid>` fallback.
+        let ok = Command::new("kill")
+            .args(["-9", "--", &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("kill")
+                .args(["-9", &neg_pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Terminate a spawned CLI process AND its full descendant process tree/group (`colab` -> `ssh`
+/// -> `ProxyCommand` / `python`) so inherited pipe handles cannot leak threads on forced kill.
+pub fn kill_child_tree(child: &mut Child) {
+    kill_pid_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -849,6 +936,10 @@ mod tests {
             classify_assign_failure(1, "HTTP 500 Internal Error (trace_id: 9400182)"),
             ProvisionOutcome::AmbiguousMustReconcile(_)
         ));
+        assert!(matches!(
+            classify_assign_failure(1, "HTTP 500 Internal Error (trace_id: 400)"),
+            ProvisionOutcome::AmbiguousMustReconcile(_)
+        ));
     }
 
     #[test]
@@ -858,5 +949,43 @@ mod tests {
         assert!(name.contains("A100"));
         assert!((gb - 80.0).abs() < 0.01);
         assert!(parse_gpu_vram_probe("CG_GPU=NONE\n").unwrap().is_none());
+    }
+
+    #[test]
+    fn stop_and_confirm_rechecks_after_final_sleep_and_formats_unicode_follow_launcher() {
+        // Runtime disappears during the final 6s wait -> must confirm Ok on post-sleep check.
+        let mut list_calls = 0usize;
+        let mut sleeps = Vec::new();
+        let res = stop_and_confirm_with(
+            "m-s-final",
+            &[1, 3, 6],
+            |_| Ok(()),
+            || {
+                list_calls += 1;
+                if list_calls <= 3 {
+                    Ok(vec![SessionEntry {
+                        name: "cg-j-g1".to_string(),
+                        endpoint: "m-s-final".to_string(),
+                        hardware: "T4".to_string(),
+                        shape: "standard".to_string(),
+                        variant: "default".to_string(),
+                    }])
+                } else {
+                    Ok(vec![])
+                }
+            },
+            |d| sleeps.push(d.as_secs()),
+        );
+        assert!(res.is_ok());
+        assert_eq!(list_calls, 4);
+        assert_eq!(sleeps, vec![1, 3, 6]);
+
+        // Unicode/non-ASCII checkpoint path must NOT contain Rust Debug `\u{...}` syntax.
+        let script = format_follow_launcher("/content/模型断点", 2.0, 30, "host-1", "").unwrap();
+        assert!(!script.contains("\\u{"));
+        assert!(script.contains("json.loads("));
+        assert!(!GpuSpec::parse("CPU").unwrap().is_billed());
+        assert!(GpuSpec::parse("CPU:hm").unwrap().is_billed());
+        assert!(GpuSpec::parse("H100").unwrap().is_billed());
     }
 }
