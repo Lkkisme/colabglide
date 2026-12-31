@@ -37,7 +37,7 @@ ColabGlide 是一个纯 Rust（零 `unsafe`）命令行工具，Windows 发布�
      - **Windows (x64)**：下载 `colabglide-windows-x64.exe`，改名为 `colabglide.exe` 放进系统 `PATH` 即可。
    - **源码编译（Windows / Linux / macOS，需要 Rust 1.89+）**：
      ```bash
-     cargo install --path .
+     git clone https://github.com/Lkkisme/colabglide && cd colabglide && cargo install --path .
      ```
    - 运行体检确认环境就绪：
      ```bash
@@ -64,7 +64,7 @@ ColabGlide 不绑定任何训练框架（PyTorch、JAX、Julia 或任意脚本�
 ```powershell
 colabglide relay `
   --job llama-sft `
-  --gpus H100,G4,A100:hm,A100 `
+  --gpus "H100,G4,A100:hm,A100" `
   --min-vram-gb 80 `
   --code ./src `
   --setup-cmd "pip install -q -r requirements.txt" `
@@ -89,7 +89,7 @@ colabglide relay \
   --max-waste-cu 1.5
 ```
 
-*（如果模型显存在 `24 GB` 以内，改用 `--gpus L4 --min-vram-gb 20`，`16 GB` 以内可加 `T4`。想免费空跑联调可直接用 `--gpus CPU`。）*
+*（如果模型显存在 `24 GB` 以内，改用 `--gpus L4 --min-vram-gb 20`，`16 GB` 以内可加 `T4`。想免费用 CPU 跑一遍联调，可直接传 `--gpus CPU`。）*
 
 ### 极简断点续训脚本范例
 
@@ -125,16 +125,16 @@ Path(os.environ["COLABGLIDE_DONE_FILE"]).write_text("done")
    Colab 分配接口偶尔在后台已经开出计费实例后才返回 HTTP `503` 或超时。ColabGlide 彻底关闭客户端隐藏重试，分配前先快照已有实例，遇到异常后在 `5s / 15s / 35s` 核对晚到实例，并按底层端点 ID（`m-s-...`）强停且二次复核消失。仅在确认同一账号没有他人在手动开卡时，再开启 `--exclusive-account` 自动清理未命名实例。
 
 2. **真实 `nvidia-smi` 显存验真与单形态防护**
-   在请求前就拦截 `H100`、`G4`、`L4` 上会导致 400 报错的 `:hm` 参数。开机后立刻调用 `nvidia-smi` 验真显存，如果指定了 `--min-vram-gb 80` 却抽到 40 GB A100，立即退租并切回候选队列。
+   在请求前就拦截 `H100`、`G4`、`L4` 不支持的 `:hm` 参数。开机后立刻调用 `nvidia-smi` 验真显存，如果指定了 `--min-vram-gb 80` 却抽到 40 GB A100，立即退租并切回候选队列。
 
 3. **虚拟机内单调时钟失联自毁（Dead-Man's Switch）**
    训练启动后，每个实例内部都会挂起纯标准库看门狗，基于单调时钟 `time.monotonic()` 计时。哪怕本地电脑合盖休眠、断网或死机，只要心跳中断超过按 `--max-waste-cu` 与当前消耗速率估算的租约上限（范围 `120–1800` 秒），实例会自动绕过代理向 `http://$TBE_RUNTIME_ADDR/unassign` 发起退租，显著压低闲置空烧风险。
 
 4. **增量 SHA-256 SSH 断点同步 + 本地硬链接去重（不依赖 `rclone`）**
-   代码与断点直接走 `colab ssh` 管道传输，禁用 `--proxy-mode`（防止会话失效时静默新开一张计费卡）。周期与最终拉取采用内容寻址增量同步，未变化的大体积权重分片不走网络重传，直接在本地快照间硬链接零拷贝复用，并核对传输文件集合与复用分片的 SHA-256。上传先核对 SHA-256 再解包，恢复断点原样还原，全程挂 `180s` 字节活跃度停滞看门狗。
+   代码与断点直接走已有会话的 `colab ssh` 管道传输（不依赖 `rclone`，也不会因会话失效静默新开计费卡）。周期与最终拉取采用内容寻址增量同步，未变化的大体积权重分片不走网络重传，直接在本地快照间硬链接零拷贝复用。上传先核对 SHA-256 再解包，恢复断点原样还原，全程挂 `180s` 字节活跃度停滞看门狗。
 
-5. **1 小时令牌刷新自动重连与停稳确认交接**
-   Colab 代理令牌大约每小时轮换一次。遇到日志流意外中断，ColabGlide 会先查 `colab sessions`，原实例仍在线就直接重连绝不重复开卡。定时交接时，排空指令自带退避重试并透传真实完成状态。若多次重试仍无法确认远端训练进程停稳，会直接退租并安全报错，绝不在写盘中途拉取残缺权重。
+5. **断流自动重连与停稳确认交接**
+   遇到日志流意外中断（包括约每小时一次的代理令牌轮换），ColabGlide 会先查 `colab sessions`，原实例仍在线就直接重连绝不重复开卡。定时交接时，排空指令自带退避重试并透传真实完成状态。若多次重试仍无法确认远端训练启动进程退出，会直接退租并安全报错，绝不在写盘中途拉取残缺权重。
 
 ## 常用子命令
 
