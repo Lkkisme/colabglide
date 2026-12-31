@@ -31,6 +31,7 @@ TBE = SD / "tbe_addr.txt"
 DRAIN = SD / "drain"
 DONE = SD / "done"
 OFF = SD / "follow.offset"
+CKPT_FP = SD / "ckpt_fp.txt"
 SKIP_PREFIXES = (".tmp", ".staging")
 SKIP_SUFFIXES = (".tmp", ".part", ".partial")
 
@@ -219,10 +220,12 @@ def cmd_start(payload_path: str) -> None:
     tbe = find_tbe()
     if tbe:
         write_atomic(TBE, tbe)
-    for stale in (REC, DRAIN, DONE, PID, OFF, PULL_ACTIVE):
+    for stale in (REC, DRAIN, DONE, PID, OFF, PULL_ACTIVE, CKPT_FP):
         stale.unlink(missing_ok=True)
     LOG.write_bytes(b"")
     write_atomic(BEAT, "host-0")
+    init_ckpt = Path(cfg["remote_ckpt"]) if cfg.get("remote_ckpt") else None
+    write_atomic(CKPT_FP, ckpt_fingerprint(init_ckpt))
     ttl = float(cfg.get("lease_ttl_secs", 480.0))
     pttl = float(cfg.get("post_exit_ttl_secs", 300.0))
     for args in (["watchdog", str(ttl), str(pttl)], ["run-wrapper", payload_path]):
@@ -244,7 +247,7 @@ def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str) ->
     ckpt = Path(ckpt_str) if ckpt_str else None
     off_txt = read_text(OFF)
     off = int(off_txt) if off_txt.isdigit() else 0
-    last_fp = ckpt_fingerprint(ckpt)
+    last_fp = read_text(CKPT_FP)
     need_nl = False
     slice_end = time.monotonic() + max(5.0, max_secs)
 
@@ -275,6 +278,7 @@ def cmd_follow(ckpt_str: str, poll_s: float, max_secs: float, host_beat: str) ->
         fp = ckpt_fingerprint(ckpt)
         if fp and fp != last_fp:
             last_fp = fp
+            write_atomic(CKPT_FP, fp)
             emit_ctrl(f"[CG_CKPT_DIRTY] fp={fp}")
         if REC.is_file():
             flush_log(0)
