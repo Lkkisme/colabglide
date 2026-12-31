@@ -2,9 +2,17 @@
 
 English | [中文](./README_CN.md)
 
-Train past Google Colab's 12h/24h runtime wall on H100, G4, A100, L4, or T4 GPUs without babysitting sessions or leaking Compute Units.
+Train past Google Colab's 12h/24h runtime wall on H100, G4, A100, L4, or T4 GPUs without babysitting sessions.
 
-ColabGlide is a small, zero-`unsafe` Rust CLI (`~1.2 MiB` release binary) layered directly over Google's official [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli). It keeps one continuous job running across sequential Colab runtimes, streaming logs live, pulling incremental SHA-256 checkpoints over SSH with local hardlink deduplication, draining cleanly before disconnection, and handing off to a fresh GPU automatically.
+ColabGlide is a small, zero-`unsafe` Rust CLI (`~1.2 MiB` Windows release binary) layered directly over Google's official [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli). It keeps one continuous job running across sequential Colab runtimes, streaming logs live, pulling incremental SHA-256 checkpoints over SSH with local hardlink deduplication, draining cleanly before disconnection, and handing off to a fresh GPU automatically.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/colabglide-relay-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/colabglide-relay-light.png">
+    <img src="./assets/colabglide-relay-light.png" alt="ColabGlide >24h GPU relay timeline, SHA-256 delta hardlink sync, and in-VM dead-man's switch" width="820">
+  </picture>
+</p>
 
 ## Prerequisites & Install
 
@@ -16,8 +24,17 @@ ColabGlide is a small, zero-`unsafe` Rust CLI (`~1.2 MiB` release binary) layere
    ```
    > **Important OAuth pitfall**: During `colab login`, Google's consent screen leaves permission checkboxes **unchecked by default**. Check **all three** boxes (`Google Cloud Platform`, `Colaboratory`, `Google Drive`) before clicking Continue, or `colab usage` will fail with `Unauthorized`.
 
-2. **Install `colabglide`**:
-   - **Windows (no Rust required)**: download `colabglide-windows-x64.exe` from [GitHub Releases](https://github.com/Lkkisme/colabglide/releases/latest) (verify with `SHA256SUMS.txt`), rename to `colabglide.exe`, and place it in your `PATH`.
+2. **Install `colabglide` (no Rust required)**:
+   - **Prebuilt binaries** from [GitHub Releases](https://github.com/Lkkisme/colabglide/releases/latest) (verified against `SHA256SUMS.txt`):
+     - **macOS (Apple Silicon)**:
+       ```bash
+       mkdir -p ~/.local/bin && curl -fsSL https://github.com/Lkkisme/colabglide/releases/latest/download/colabglide-macos-arm64 -o ~/.local/bin/colabglide && chmod +x ~/.local/bin/colabglide
+       ```
+     - **Linux (static x64)**:
+       ```bash
+       mkdir -p ~/.local/bin && curl -fsSL https://github.com/Lkkisme/colabglide/releases/latest/download/colabglide-linux-x64 -o ~/.local/bin/colabglide && chmod +x ~/.local/bin/colabglide
+       ```
+     - **Windows (x64)**: download `colabglide-windows-x64.exe` from [Releases](https://github.com/Lkkisme/colabglide/releases/latest), rename to `colabglide.exe`, and place it in your `PATH`.
    - **Build from source (Windows / Linux / macOS, Rust 1.89+)**:
      ```bash
      cargo install --path .
@@ -40,7 +57,7 @@ ColabGlide is framework-agnostic (PyTorch, JAX, Julia, or any shell command) and
 | `COLABGLIDE_DRAIN_FILE` | Created right before `SIGTERM` during a planned handover |
 | `COLABGLIDE_DONE_FILE` | Optional marker file: touch it before exiting to signal final completion even during drain |
 
-### Example: Multi-Day 80 GiB Run (`H100` -> `G4` -> `A100`)
+### Example: Multi-Day 80 GB Run (`H100` -> `G4` -> `A100`)
 
 **Windows PowerShell** (use single quotes around `--cmd` so `$COLABGLIDE_CKPT_DIR` expands on the Linux VM, not locally):
 
@@ -72,9 +89,9 @@ colabglide relay \
   --max-waste-cu 1.5
 ```
 
-*(For models that fit in `<= 24 GiB` VRAM, drop `--min-vram-gb 80` and use `--gpus L4,T4`. For free dry-run tests, pass `--gpus CPU`.)*
+*(For models up to 24 GB VRAM, use `--gpus L4 --min-vram-gb 20`, or `--gpus T4` for <= 16 GB workloads. For a free dry run, pass `--gpus CPU`.)*
 
-### Minimal Resumable Training Script (20 Lines)
+### Minimal Resumable Training Script
 
 Write checkpoints atomically via a `.tmp` file + `os.replace()` so periodic pulls never capture a half-written file, and handle `SIGTERM` to save cleanly on handover:
 
@@ -100,7 +117,7 @@ for s in range(step + 1, 1001):
 Path(os.environ["COLABGLIDE_DONE_FILE"]).write_text("done")
 ```
 
-If your script uses a different command on resume, pass `--resume-cmd`. Press `Ctrl+C` once for a graceful drain + final checkpoint pull; press `Ctrl+C` a second time to force-abort an in-flight pull and release the VM immediately.
+If your script uses a different command on resume, pass `--resume-cmd`. Press `Ctrl+C` once for a graceful drain and final checkpoint pull. Press `Ctrl+C` a second time to force-abort an in-flight pull and release the VM immediately.
 
 ## Built-In Safeguards
 
@@ -108,18 +125,20 @@ If your script uses a different command on resume, pass `--resume-cmd`. Press `C
    Google's allocation endpoint occasionally returns HTTP `503` or times out after the backend already created a billable runtime. ColabGlide disables hidden client retries, snapshots active endpoints before each call, reconciles late-arriving runtimes across `5s / 15s / 35s`, and stops confirmed runtimes by raw endpoint ID (`m-s-...`) before verifying disappearance in `colab sessions`. Pass `--exclusive-account` only if no one else is manually launching runtimes on the same account.
 
 2. **Live `nvidia-smi` VRAM check and single-shape guard**
-   Rejects invalid `:hm` requests on single-shape GPUs (`H100`, `G4`, `L4`) before calling Colab, then runs `nvidia-smi` right after allocation so an A100 40 GiB instance is released immediately when `--min-vram-gb 80` is set.
+   Rejects invalid `:hm` requests on single-shape GPUs (`H100`, `G4`, `L4`) before calling Colab, then runs `nvidia-smi` right after allocation so an A100 40 GB instance is released immediately when `--min-vram-gb 80` is set.
 
 3. **In-VM monotonic dead-man's switch**
-   Every VM runs a lightweight stdlib watchdog keyed to `time.monotonic()`. If your laptop sleeps, crashes, or loses Wi-Fi and heartbeats stop past the dynamic lease TTL (`max(120s, 3600 * max_waste_cu / rate_cu_hr - 15s)`, capped at `1800s`), the VM posts `POST http://$TBE_RUNTIME_ADDR/unassign` (bypassing `HTTP_PROXY`) to release itself.
+   Once the training job starts, each VM runs a lightweight stdlib watchdog keyed to `time.monotonic()`. If your laptop sleeps, crashes, or loses Wi-Fi and heartbeats stop past the dynamic lease TTL (`max(120s, 3600 * max_waste_cu / rate_cu_hr - 15s)`, capped at `1800s`), the VM posts `http://$TBE_RUNTIME_ADDR/unassign` (bypassing `HTTP_PROXY`) to release itself and limit idle billing risk.
 
 4. **Incremental SHA-256 SSH checkpoints with hardlink deduplication (no `rclone`)**
-   Transfers code and finalized checkpoints directly over `colab ssh` without `--proxy-mode` (so a vanished session never implicitly spawns a second billable VM). Periodic and final pulls negotiate a content-addressed delta (`--delta`), skipping unchanged multi-GB shards over the wire and hardlinking them locally across snapshots with exact set-conservation checks. Uploads verify a single-pass 76-byte SHA-256 commit trailer before unpacking, restore snapshots verbatim (`0` skipped entries + exact file-count verification), and run under a monotonic byte-activity stall watchdog (`180s`).
+   Transfers code and finalized checkpoints directly over `colab ssh` without `--proxy-mode` (so a vanished session never implicitly spawns a second billable VM). Periodic and final pulls negotiate a content-addressed delta, skipping unchanged multi-GB shards over the wire and hardlinking them locally across snapshots while checking the file set and reused SHA-256 digests. Uploads verify a SHA-256 digest before unpacking, restore snapshots verbatim, and run under a monotonic byte-activity stall watchdog (`180s`).
 
 5. **Proxy-token refresh reattach and confirmed handover drain**
-   Colab proxy tokens rotate roughly every hour. On an unexpected log stream EOF, ColabGlide queries `colab sessions` first and reattaches instead of spawning a duplicate GPU. During scheduled handover, `drain` retries across token refreshes, propagates the real remote receipt (`done: true` preserved), and fails closed instead of pulling live in-flight weights if process termination cannot be confirmed.
+   Colab proxy tokens rotate roughly every hour. On an unexpected log-stream disconnect, ColabGlide queries `colab sessions` first and reattaches instead of spawning a duplicate GPU. During scheduled handover, `drain` retries across token refreshes, preserves real remote completion status, and fails closed instead of pulling live in-flight weights if process termination cannot be confirmed.
 
 ## Commands
+
+By default, `--job <NAME>` stores local state and downloaded checkpoints under `.colabglide/<NAME>/` (pass `--state-dir` to override):
 
 ```bash
 colabglide doctor                      # Check colab CLI, auth, CU balance, and active sessions

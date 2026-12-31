@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach (e.g. v0.1.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: colabglide.exe
+            asset_name: colabglide-windows-x64.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: colabglide
+            asset_name: colabglide-macos-arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin_name: colabglide
+            asset_name: colabglide-linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl toolchain (Linux static binary)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build release binary (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$PWD=/src --remap-path-prefix=$env:USERPROFILE=/home --remap-path-prefix=$env:CARGO_HOME=/cargo"
+          cargo build --release --locked --target ${{ matrix.target }}
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin_name }}" "dist\${{ matrix.asset_name }}"
+          $ver = (& "dist\${{ matrix.asset_name }}" --version).Trim()
+          Write-Host "Built version: $ver"
+          $expected = "colabglide " + ($env:TAG -replace '^v', '')
+          if ($ver -ne $expected) { throw "Version mismatch: got '$ver', expected '$expected'" }
+
+      - name: Build release binary (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/src --remap-path-prefix=${HOME}=/home"
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+          chmod +x "dist/${{ matrix.asset_name }}"
+          ver="$("dist/${{ matrix.asset_name }}" --version)"
+          echo "Built version: $ver"
+          expected="colabglide ${TAG#v}"
+          if [ "$ver" != "$expected" ]; then
+            echo "Version mismatch: got '$ver', expected '$expected'" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd dist
+          sha256sum colabglide-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" colabglide-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" colabglide-* SHA256SUMS.txt \
+              --target "$(git rev-parse HEAD)" \
+              --title "ColabGlide ${TAG}" \
+              --generate-notes
+          fi
