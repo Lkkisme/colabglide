@@ -37,7 +37,7 @@ ColabGlide is a small, zero-`unsafe` Rust CLI (`~1.2 MiB` Windows release binary
      - **Windows (x64)**: download `colabglide-windows-x64.exe` from [Releases](https://github.com/Lkkisme/colabglide/releases/latest), rename to `colabglide.exe`, and place it in your `PATH`.
    - **Build from source (Windows / Linux / macOS, Rust 1.89+)**:
      ```bash
-     cargo install --path .
+     git clone https://github.com/Lkkisme/colabglide && cd colabglide && cargo install --path .
      ```
    - Verify your setup:
      ```bash
@@ -64,7 +64,7 @@ ColabGlide is framework-agnostic (PyTorch, JAX, Julia, or any shell command) and
 ```powershell
 colabglide relay `
   --job llama-sft `
-  --gpus H100,G4,A100:hm,A100 `
+  --gpus "H100,G4,A100:hm,A100" `
   --min-vram-gb 80 `
   --code ./src `
   --setup-cmd "pip install -q -r requirements.txt" `
@@ -89,7 +89,7 @@ colabglide relay \
   --max-waste-cu 1.5
 ```
 
-*(For models up to 24 GB VRAM, use `--gpus L4 --min-vram-gb 20`, or `--gpus T4` for <= 16 GB workloads. For a free dry run, pass `--gpus CPU`.)*
+*(For models up to 24 GB VRAM, use `--gpus L4 --min-vram-gb 20`, or `--gpus T4` for <= 16 GB workloads. For a free CPU smoke test, pass `--gpus CPU`.)*
 
 ### Minimal Resumable Training Script
 
@@ -131,10 +131,10 @@ If your script uses a different command on resume, pass `--resume-cmd`. Press `C
    Once the training job starts, each VM runs a lightweight stdlib watchdog keyed to `time.monotonic()`. If your laptop sleeps, crashes, or loses Wi-Fi and heartbeats stop past the dynamic lease TTL (`max(120s, 3600 * max_waste_cu / rate_cu_hr - 15s)`, capped at `1800s`), the VM posts `http://$TBE_RUNTIME_ADDR/unassign` (bypassing `HTTP_PROXY`) to release itself and limit idle billing risk.
 
 4. **Incremental SHA-256 SSH checkpoints with hardlink deduplication (no `rclone`)**
-   Transfers code and finalized checkpoints directly over `colab ssh` without `--proxy-mode` (so a vanished session never implicitly spawns a second billable VM). Periodic and final pulls negotiate a content-addressed delta, skipping unchanged multi-GB shards over the wire and hardlinking them locally across snapshots while checking the file set and reused SHA-256 digests. Uploads verify a SHA-256 digest before unpacking, restore snapshots verbatim, and run under a monotonic byte-activity stall watchdog (`180s`).
+   Transfers code and finalized checkpoints directly over `colab ssh` on an existing session (avoiding `rclone` and implicit VM allocation). Periodic and final pulls negotiate a content-addressed delta, skipping unchanged multi-GB shards over the wire and hardlinking unchanged cached files locally across snapshots. Uploads verify a SHA-256 digest before unpacking, restore snapshots verbatim, and run under a monotonic byte-activity stall watchdog (`180s`).
 
 5. **Proxy-token refresh reattach and confirmed handover drain**
-   Colab proxy tokens rotate roughly every hour. On an unexpected log-stream disconnect, ColabGlide queries `colab sessions` first and reattaches instead of spawning a duplicate GPU. During scheduled handover, `drain` retries across token refreshes, preserves real remote completion status, and fails closed instead of pulling live in-flight weights if process termination cannot be confirmed.
+   On an unexpected log-stream disconnect (including around hourly proxy-token rotations), ColabGlide queries `colab sessions` first and reattaches instead of spawning a duplicate GPU. During scheduled handover, `drain` retries across token refreshes, preserves real remote completion status, and fails closed instead of pulling live in-flight weights if runner process exit cannot be confirmed.
 
 ## Commands
 
