@@ -17,7 +17,7 @@ ColabGlide 是一个纯 Rust（零 `unsafe`）命令行工具，Windows 发布�
 ## 环境准备与安装
 
 1. **安装并登录 Google 官方 Colab 命令行（只需一次）**：
-   - Windows 用户请确认已安装 [`uv`](https://docs.astral.sh/uv/)，且系统自带 OpenSSH 客户端（`ssh` 可在命令行直接运行）。
+   - 请确认本机可用 `ssh`，且存在默认 Ed25519/ECDSA 公钥（`~/.ssh/id_ed25519.pub` 或 `id_ecdsa.pub`，官方 `colab ssh` 必需，若尚未生成可先执行一次 `ssh-keygen -t ed25519`）。Windows 用户另请确认已安装 [`uv`](https://docs.astral.sh/uv/)。
    ```bash
    uv tool install google-colab-cli
    colab login
@@ -25,7 +25,7 @@ ColabGlide 是一个纯 Rust（零 `unsafe`）命令行工具，Windows 发布�
    > **首次授权必看**：运行 `colab login` 打开 Google 授权页时，三个权限复选框**默认未勾选**。请务必把 `Google Cloud Platform`、`Colaboratory`、`Google Drive` **全部勾上**再点继续，否则查算力点会直接报 `Unauthorized`。
 
 2. **安装 `colabglide`（免装 Rust）**：
-   - 前往 [GitHub Releases](https://github.com/Lkkisme/colabglide/releases/latest) 直接下载三平台预编译单文件（附 `SHA256SUMS.txt` 校验）：
+   - 前往 [GitHub Releases](https://github.com/Lkkisme/colabglide/releases/latest) 直接下载三平台预编译单文件（发布页附带 `SHA256SUMS.txt` 校验文件）：
      - **macOS (Apple Silicon)**：
        ```bash
        mkdir -p ~/.local/bin && curl -fsSL https://github.com/Lkkisme/colabglide/releases/latest/download/colabglide-macos-arm64 -o ~/.local/bin/colabglide && chmod +x ~/.local/bin/colabglide

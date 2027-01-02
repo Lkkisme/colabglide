@@ -10,6 +10,7 @@ use cli_client::{ColabCliConfig, GpuSpec};
 use relay::{run_relay, RelayConfig};
 use state::{CheckpointManifest, RelayLedger};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -107,7 +108,7 @@ struct RelayArgs {
     #[arg(long, default_value_t = 300)]
     safety_margin_secs: u64,
 
-    /// Worst-case wasted Compute Units allowed if the host loses power/network (sets in-VM dead-man TTL).
+    /// Target wasted Compute Units used to size the in-VM dead-man lease TTL (clamped to 120–1800s).
     #[arg(long, default_value_t = 1.5)]
     max_waste_cu: f64,
 
@@ -182,11 +183,65 @@ fn parse_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>, String>
     Ok(map)
 }
 
+/// Resolve `~` matching CPython 3.8+ `os.path.expanduser("~")` (used by `google-colab-cli` `colab ssh`).
+fn resolve_colab_home(
+    is_windows: bool,
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    homedrive: Option<&OsStr>,
+    homepath: Option<&OsStr>,
+) -> Option<PathBuf> {
+    fn non_empty(v: Option<&OsStr>) -> Option<&OsStr> {
+        v.filter(|s| !s.is_empty())
+    }
+    if is_windows {
+        if let Some(up) = non_empty(userprofile) {
+            return Some(PathBuf::from(up));
+        }
+        if let Some(hp) = non_empty(homepath) {
+            let mut combined = OsString::new();
+            if let Some(hd) = non_empty(homedrive) {
+                combined.push(hd);
+            }
+            combined.push(hp);
+            return Some(PathBuf::from(combined));
+        }
+        None
+    } else {
+        non_empty(home).map(PathBuf::from)
+    }
+}
+
+fn find_default_ssh_pubkey() -> Option<PathBuf> {
+    let home = resolve_colab_home(
+        cfg!(windows),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+        std::env::var_os("HOMEDRIVE").as_deref(),
+        std::env::var_os("HOMEPATH").as_deref(),
+    )?;
+    let ssh_dir = home.join(".ssh");
+    for name in ["id_ed25519.pub", "id_ecdsa.pub"] {
+        let candidate = ssh_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn cmd_doctor(cli: &ColabCliConfig) -> Result<(), String> {
     println!("colabglide doctor");
     let ver = cli.version()?;
     println!("  [OK] colab CLI     : {ver}");
     println!("  [OK] retry guard   : COLAB_CLI_ASSIGN_RETRIES=0 (enforced per-process)");
+    match find_default_ssh_pubkey() {
+        Some(key) => println!("  [OK] SSH pubkey    : {}", key.display()),
+        None => {
+            println!("  [WARN] SSH pubkey  : no ~/.ssh/id_ed25519.pub or id_ecdsa.pub found");
+            println!("         Tip: `colab ssh` requires a default Ed25519/ECDSA key; run `ssh-keygen -t ed25519`.");
+        }
+    }
     match cli.usage() {
         Ok(u) => println!(
             "  [OK] compute units : {:.2} CU (burn {:.2}/hr, active={})",
@@ -428,5 +483,53 @@ fn main() {
     if let Err(e) = real_main() {
         eprintln!("[colabglide] ERROR: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_colab_home_matches_python_expanduser_and_skips_empty_vars() {
+        // Windows ignores HOME (e.g., Git Bash / MSYS2) and prefers non-empty USERPROFILE.
+        assert_eq!(
+            resolve_colab_home(
+                true,
+                Some(OsStr::new(r"C:\msys64\home\alice")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                Some(OsStr::new("D:")),
+                Some(OsStr::new(r"\Users\fallback")),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+
+        // Windows falls back to HOMEDRIVE + HOMEPATH when USERPROFILE is empty or unset.
+        assert_eq!(
+            resolve_colab_home(
+                true,
+                Some(OsStr::new(r"C:\msys64\home\alice")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("C:")),
+                Some(OsStr::new(r"\Users\alice")),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+
+        // Unix uses non-empty HOME only and does not collapse empty HOME="" to relative "./".
+        assert_eq!(
+            resolve_colab_home(
+                false,
+                Some(OsStr::new("")),
+                Some(OsStr::new("/ignored")),
+                None,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_colab_home(false, Some(OsStr::new("/home/alice")), None, None, None),
+            Some(PathBuf::from("/home/alice"))
+        );
     }
 }
