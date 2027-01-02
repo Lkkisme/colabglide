@@ -17,7 +17,7 @@ ColabGlide is a small, zero-`unsafe` Rust CLI (`~1.2 MiB` Windows release binary
 ## Prerequisites & Install
 
 1. **Install and sign in to Google's official Colab CLI (once)**:
-   - On Windows, make sure [`uv`](https://docs.astral.sh/uv/) and Windows's built-in OpenSSH Client (`ssh` in `PATH`) are available.
+   - Make sure OpenSSH Client (`ssh` in `PATH`) and a default Ed25519/ECDSA SSH key (`~/.ssh/id_ed25519.pub` or `id_ecdsa.pub`, required by `google-colab-cli` for `colab ssh` — run `ssh-keygen -t ed25519` if you don't have one) are present. On Windows, install [`uv`](https://docs.astral.sh/uv/) as well.
    ```bash
    uv tool install google-colab-cli
    colab login
@@ -25,7 +25,7 @@ ColabGlide is a small, zero-`unsafe` Rust CLI (`~1.2 MiB` Windows release binary
    > **Important OAuth pitfall**: During `colab login`, Google's consent screen leaves permission checkboxes **unchecked by default**. Check **all three** boxes (`Google Cloud Platform`, `Colaboratory`, `Google Drive`) before clicking Continue, or `colab usage` will fail with `Unauthorized`.
 
 2. **Install `colabglide` (no Rust required)**:
-   - **Prebuilt binaries** from [GitHub Releases](https://github.com/Lkkisme/colabglide/releases/latest) (verified against `SHA256SUMS.txt`):
+   - **Prebuilt binaries** from [GitHub Releases](https://github.com/Lkkisme/colabglide/releases/latest) (checksums published in `SHA256SUMS.txt`):
      - **macOS (Apple Silicon)**:
        ```bash
        mkdir -p ~/.local/bin && curl -fsSL https://github.com/Lkkisme/colabglide/releases/latest/download/colabglide-macos-arm64 -o ~/.local/bin/colabglide && chmod +x ~/.local/bin/colabglide
